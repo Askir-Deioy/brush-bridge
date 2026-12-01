@@ -144,9 +144,40 @@ def backup(path: Path, keep: int = 10) -> Path:
     return dst
 
 
+_WIN_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
 def safe_filename(name: str, fallback: str = "brush") -> str:
-    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
-    return s[:120] or fallback
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', "_", str(name or "")).strip(" .")
+    s = s[:120].strip(" .")
+    if not s:
+        return fallback
+    if s.split(".", 1)[0].strip().upper() in _WIN_RESERVED_NAMES:
+        s = f"_{s}"
+    return s
+
+
+def safe_output_path(path: Path, *, known_suffixes: Iterable[str] = (), fallback: str = "brush") -> Path:
+    """Sanitize the final filename/folder component of an export path for Windows safety."""
+    p = Path(path)
+    name = p.name
+    if not name:
+        return p
+    suffix = p.suffix
+    allowed = {e.lower() for e in known_suffixes if e}
+    if (
+        len(suffix) > 1
+        and (not allowed or suffix.lower() in allowed)
+        and suffix.rstrip(" .") == suffix
+        and not re.search(r'[\\/:*?"<>|\x00-\x1f\x7f]', suffix)
+    ):
+        stem = name[:-len(suffix)]
+        return p.with_name(f"{safe_filename(stem, fallback)}{suffix}")
+    return p.with_name(safe_filename(name, fallback))
 
 
 def unique_path(path: Path) -> Path:

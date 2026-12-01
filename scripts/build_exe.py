@@ -44,14 +44,9 @@ def main() -> int:
         subprocess.check_call([sys.executable, str(ROOT / "scripts" / "make_icon.py")])
     launcher = ROOT / "packaging" / "launcher.py"
     launcher.write_text(
-        "import sys, traceback\nfrom pathlib import Path\ntry:\n"
-        "    from brush_bridge.gui.app import main\n    sys.exit(main())\n"
-        "except Exception:\n"
-        "    if '--smoke-test' in sys.argv:\n"
-        "        dest = Path(sys.argv[sys.argv.index('--smoke-test') + 1])\n"
-        "        dest.mkdir(parents=True, exist_ok=True)\n"
-        "        (dest / 'startup-error.txt').write_text(traceback.format_exc(), encoding='utf-8')\n"
-        "        sys.exit(1)\n    raise\n", encoding="utf-8")
+        "import sys\nfrom brush_bridge.gui.app import main\n\nraise SystemExit(main())\n",
+        encoding="utf-8",
+    )
     args = [
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
         "--name", "BrushBridge",

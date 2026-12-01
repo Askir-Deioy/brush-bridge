@@ -4,7 +4,7 @@
 
 作者：askir。本软件完全免费。
 
-> 本地开发版 **0.5.0**：新增独立 `.brushpkg` 主存档、来源保留、逐支转换报告、画世界 Pro BRU、Procreate 内置素材查找和 SAI2 共享包读取。先看 [中文快速开始](docs/QUICKSTART_ZH.md)、[文件规范](docs/BRUSHPKG.md) 和 [实现与验收状态](docs/IMPLEMENTATION_STATUS.md)。下文保留上游功能介绍，其中实机兼容和“无损”描述不代表本地版本已经完成对应验收。
+> 当前版本 **0.6.1**：修复笔刷名含尾空格、尾点、特殊字符或 Windows 保留设备名导致导出失败的问题（`BB-019`）；延续 0.6.0 构成主义海报排版 + `#0D0D18` 深海暗蓝互动星空 + 毛玻璃界面（全界面无 emoji），独立 V-HSV 取色器支持防重复单次同步、屏幕放大镜反向吸色与「全程同步 CSP」双向联动，并合入独立 `.brushpkg` 主存档、画世界 Pro BRU、Procreate→Krita 湿混与动态纹理修复、SAI2 便捷工具。先看 [中文快速开始](docs/QUICKSTART_ZH.md)、[文件规范](docs/BRUSHPKG.md) 和 [实现与验收状态](docs/IMPLEMENTATION_STATUS.md)。下文保留上游功能介绍，其中实机兼容和“无损”描述不代表本地版本已经完成对应验收。
 
 **在 Photoshop、Clip Studio Paint (CSP)、优动漫、Procreate、画世界 Pro、SAI2、Krita、GIMP、MyPaint 之间转换笔刷文件的桌面工具。**
 面向画师设计：打开笔刷文件 → 勾选笔刷 → 选择目标格式和导出位置 → 完成转换。
@@ -64,15 +64,15 @@
 
 1. 从 [Releases](https://github.com/Askir-Deioy/brush-bridge/releases/latest) 下载“简洁用户版” MSI；安装后，安装目录根部的 `BrushBridge.exe` 就是图形界面，开始菜单也有快捷方式。
    也可以下载同一 Release 的便携 ZIP，直接运行根部的 `BrushBridge.exe`（无需安装）。开发版目录仍使用 `BrushBridge/BrushBridge.exe` 和 `BrushBridgeCLI/BrushBridgeCLI.exe`。
-2. **① 选择文件**：点击“打开笔刷文件”，或把笔刷文件拖进窗口。
-3. **② 勾选笔刷**：可以搜索、按分组筛选、全选。
-4. **③ 选择目标格式**：选择目标软件格式或 `.brushpkg` 通用分享格式，点 **开始转换** 并选择导出位置。
+2. **01 选择文件**：点击“+ 打开笔刷文件...”，或把笔刷文件拖进窗口。
+3. **02 勾选笔刷**：可以搜索、按分组筛选、全选。
+4. **03 选择目标格式**：选择目标软件格式或 `.brushpkg` 通用分享格式，点 **开始转换** 并选择导出位置。
 
 **常见问题**
 
 - *软件安装在哪里会影响转换吗？*：不会。转换页只处理笔刷文件，不检查目标软件是否安装；选择目标格式和导出位置即可。需要带到另一台电脑时，可以选择 `.brushpkg` 通用分享包，之后再转换成目标软件格式。
 - *CSP 提示「此文件无法添加到工具组面板」*：要把 .abr / .sut 拖到 **辅助工具** 面板，而不是工具面板。
-- *CSP 提示无法读取 .abr*：多半是新版 Photoshop 的 v10 格式。到「🔧 修复导入问题」页拖入文件，点「转换为通用的 v6.2 格式」。
+- *CSP 提示无法读取 .abr*：多半是新版 Photoshop 的 v10 格式。到「02 修复导入问题」页拖入文件，点对应的自动修复按钮。
 - *直接写入软件设置会不会弄坏？* 写入前会自动备份到同目录的 `brush-bridge-backups` 文件夹，并要求先关闭目标软件。
 - *Procreate 笔刷提示「使用了 Procreate 内置纹理/形状」*：这类笔刷引用的是 Procreate 自带素材库里的图片，笔刷文件里没有。
   把这些原图（文件名如 `Acrylic-Mix.jpg`、`Brush-Preset-Ink.jpg`）放进 `%LOCALAPPDATA%\BrushBridge\procreate_library`

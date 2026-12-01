@@ -17,23 +17,25 @@ import time
 from collections import OrderedDict
 from typing import Callable, Hashable, Iterable, Optional
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageStat
 from PySide6.QtCore import (
     QAbstractListModel, QModelIndex, QObject, QPointF, QRect, QRectF, QRunnable, QSize, QSortFilterProxyModel, Qt,
     QThreadPool, QTimer, Signal,
 )
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QListView, QStyle, QStyledItemDelegate, QTreeWidget, QTreeWidgetItem,
 )
 
 from ..core.model import GROUP_SEP, BrushRef, split_group
+from . import theme
 
 log = logging.getLogger(__name__)
 
 THUMB = 96
 GRID = QSize(THUMB + 34, THUMB + 58)
-ACCENT = QColor("#2f6fed")
+ACCENT = QColor(theme.ACCENT)
+ACCENT_2 = QColor(theme.ACCENT_2)
 ROLE_REF = Qt.UserRole + 1  # source row == index into model.refs
 ROLE_GROUP = Qt.UserRole + 3
 
@@ -41,16 +43,71 @@ ROLE_GROUP = Qt.UserRole + 3
 # ---------------------------------------------------------------------------------------------
 # imaging
 # ---------------------------------------------------------------------------------------------
+# Thumbnail canvases. Tip masks get a soft deep-space grey "slate" with silver-white paint; dark
+# ink on transparency gets a muted paper grey so it stays legible; nothing is pure white any more.
+_SLATE = ((15, 16, 29), (10, 11, 20))       # top, bottom (#0D0D18 slate)
+_PAPER = ((212, 216, 226), (194, 200, 212))
+_TIP_SILVER = (230, 235, 246)
+_THUMB_RADIUS = 2
+_canvas_cache: dict = {}
+
+
+def _vgradient(size: int, top: tuple, bottom: tuple) -> Image.Image:
+    key = ("grad", size, top, bottom)
+    got = _canvas_cache.get(key)
+    if got is None:
+        col = Image.new("RGBA", (1, size))
+        for y in range(size):
+            t = y / max(1, size - 1)
+            col.putpixel((0, y), tuple(round(a + (b - a) * t) for a, b in zip(top, bottom)) + (255,))
+        got = _canvas_cache[key] = col.resize((size, size), Image.NEAREST)
+    return got.copy()
+
+
+def _round_mask(size: int, radius: int = _THUMB_RADIUS) -> Image.Image:
+    """Anti-aliased rounded-square alpha mask (drawn 4x and downsampled, cached per size)."""
+    key = ("mask", size, radius)
+    got = _canvas_cache.get(key)
+    if got is None:
+        big = Image.new("L", (size * 4, size * 4), 0)
+        ImageDraw.Draw(big).rounded_rectangle((0, 0, size * 4 - 1, size * 4 - 1), radius=radius * 4, fill=255)
+        got = _canvas_cache[key] = big.resize((size, size), Image.LANCZOS)
+    return got
+
+
+def _ink_is_dark(rgba_img: Image.Image) -> bool:
+    """True when the visible (non-transparent) pixels are mostly dark ink."""
+    alpha = rgba_img.getchannel("A").point(lambda v: 255 if v > 40 else 0)
+    if not alpha.getbbox():
+        return False
+    lum = ImageStat.Stat(rgba_img.convert("L"), mask=alpha).mean[0]
+    return lum < 110
+
+
 def pil_to_qimage(img: Image.Image, size: int = THUMB) -> QImage:
-    """Square white thumbnail. Safe to call from worker threads (QImage only, no QPixmap)."""
-    if img.mode == "L":  # tip mask: 255 = paint → show dark paint on white
+    """Square rounded thumbnail for the deep-space grid. Safe to call from worker threads
+    (PIL + QImage only, no QPixmap)."""
+    if img.mode == "L":  # tip mask: 255 = paint → silver-white paint on a dark slate
         a = ImageOps.autocontrast(img, cutoff=0.5) if img.getextrema()[1] < 250 else img
-        img = Image.new("RGBA", a.size, (30, 30, 36, 0))
+        img = Image.new("RGBA", a.size, _TIP_SILVER + (0,))
         img.putalpha(a)
-    img = img.convert("RGBA")
-    img.thumbnail((size - 8, size - 8), Image.LANCZOS)
-    bg = Image.new("RGBA", (size, size), (255, 255, 255, 255))
+        canvas = _SLATE
+    else:
+        img = img.convert("RGBA")
+        canvas = None
+    img.thumbnail((size - 10, size - 10), Image.LANCZOS)
+    if canvas is None:
+        lo, hi = img.getchannel("A").getextrema()
+        if lo >= 250:  # opaque preview (often on a white background): tone pure white down a little
+            img = ImageChops.multiply(img, Image.new("RGBA", img.size, (228, 232, 240, 255)))
+            canvas = _PAPER
+        else:
+            canvas = _PAPER if _ink_is_dark(img) else _SLATE
+    bg = _vgradient(size, *canvas)
     bg.alpha_composite(img, ((size - img.width) // 2, (size - img.height) // 2))
+    ImageDraw.Draw(bg, "RGBA").rounded_rectangle((0, 0, size - 1, size - 1), radius=_THUMB_RADIUS,
+                                                 outline=(150, 175, 230, 42), width=1)
+    bg.putalpha(ImageChops.multiply(bg.getchannel("A"), _round_mask(size)))
     data = bg.tobytes("raw", "RGBA")
     return QImage(data, size, size, QImage.Format_RGBA8888).copy()
 
@@ -453,63 +510,88 @@ class BrushDelegate(QStyledItemDelegate):
 
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
-        # card
+        card = QRectF(r).adjusted(1.5, 1.5, -1.5, -1.5)
+        # Constructivist planar card: sharp 2px geometry, architectural top rule on checked cards
         if checked:
-            bg, pen = QColor("#e3ecff"), QPen(ACCENT, 2.5)
+            fill = QLinearGradient(card.topLeft(), card.bottomRight())
+            fill.setColorAt(0.0, QColor(24, 44, 92, 205))
+            fill.setColorAt(1.0, QColor(13, 21, 46, 222))
+            painter.setBrush(fill)
+            painter.setPen(QPen(ACCENT, 1.6))
         elif hover:
-            bg, pen = QColor("#f3f6fc"), QPen(QColor("#b8c8ec"), 1.2)
+            fill = QLinearGradient(card.topLeft(), card.bottomRight())
+            fill.setColorAt(0.0, QColor(22, 30, 58, 184))
+            fill.setColorAt(1.0, QColor(13, 15, 30, 200))
+            painter.setBrush(fill)
+            painter.setPen(QPen(QColor(155, 190, 255, 115), 1.1))
         else:
-            bg, pen = QColor("#ffffff"), QPen(QColor("#e6e6ec"), 1)
+            fill = QLinearGradient(card.topLeft(), card.bottomRight())
+            fill.setColorAt(0.0, QColor(16, 18, 34, 158))
+            fill.setColorAt(1.0, QColor(11, 12, 23, 182))
+            painter.setBrush(fill)
+            painter.setPen(QPen(theme.qcolor(theme.STARDUST_RGBA), 1.0))
         if focus and not checked:
-            pen = QPen(QColor("#8fa9e6"), 1.2, Qt.DashLine)
-        painter.setPen(pen)
-        painter.setBrush(bg)
-        painter.drawRoundedRect(QRectF(r).adjusted(1, 1, -1, -1), 8, 8)
+            painter.setPen(QPen(QColor(139, 178, 255, 160), 1.1, Qt.DashLine))
+        painter.drawRoundedRect(card, 2, 2)
 
-        # thumbnail
+        # Crisp top specular edge (plus bold cobalt poster bar when selected)
+        if checked:
+            painter.fillRect(QRectF(card.left() + 1, card.top() + 1, card.width() - 2, 2.5), ACCENT)
+        else:
+            spec_grad = QLinearGradient(card.left(), card.top(), card.right(), card.top())
+            spec_grad.setColorAt(0.0, QColor(195, 216, 255, 58 if hover else 34))
+            spec_grad.setColorAt(1.0, QColor(195, 216, 255, 12))
+            painter.setPen(QPen(spec_grad, 1.0))
+            painter.drawLine(QPointF(card.left() + 2, card.top() + 1), QPointF(card.right() - 2, card.top() + 1))
+
+        # thumbnail (already crisp-framed by pil_to_qimage)
         tr = QRect(r.center().x() - THUMB // 2 + 1, r.top() + 6, THUMB, THUMB)
         pm = self.model.pixmap(row)
+        thumb_path = QPainterPath()
+        thumb_path.addRoundedRect(QRectF(tr), 2, 2)
         if pm is not None:
             painter.drawPixmap(tr, pm)
         else:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#f2f2f5"))
-            painter.drawRoundedRect(QRectF(tr), 6, 6)
-            painter.setPen(QColor("#b5b5bd"))
-            painter.drawText(tr, Qt.AlignCenter, "…")
-        if checked:  # tint the thumbnail a little so the state reads even at a glance
-            painter.fillRect(tr, QColor(47, 111, 237, 28))
+            painter.setPen(QPen(QColor(150, 175, 230, 28), 1))
+            painter.setBrush(QColor(255, 255, 255, 8))
+            painter.drawPath(thumb_path)
+            painter.setPen(QColor(theme.TEXT_3))
+            painter.drawText(tr, Qt.AlignCenter, "...")
+        if checked:
+            painter.fillPath(thumb_path, QColor(63, 120, 255, 32))
 
-        # check box (top-left corner, always visible so it's obvious cells are clickable)
+        # check box (top-left corner, sharp architectural 2px square)
         cb = QRectF(r.left() + 6, r.top() + 6, 22, 22)
         if checked:
-            painter.setPen(QPen(QColor("white"), 1.5))
+            painter.setPen(QPen(QColor(180, 210, 255, 220), 1.1))
             painter.setBrush(ACCENT)
-            painter.drawRoundedRect(cb, 5, 5)
+            painter.drawRoundedRect(cb, 2, 2)
             path = QPainterPath(QPointF(cb.left() + 5.5, cb.top() + 11.5))
             path.lineTo(cb.left() + 9.5, cb.top() + 15.5)
             path.lineTo(cb.left() + 16.5, cb.top() + 7)
-            painter.setPen(QPen(QColor("white"), 2.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.setPen(QPen(QColor("white"), 2.4, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
             painter.setBrush(Qt.NoBrush)
             painter.drawPath(path)
         else:
-            painter.setPen(QPen(QColor("#6f7a90") if hover else QColor("#a3abbb"), 1.6))
-            painter.setBrush(QColor(255, 255, 255, 235))
-            painter.drawRoundedRect(cb, 5, 5)
+            chip = QLinearGradient(cb.topLeft(), cb.bottomLeft())
+            chip.setColorAt(0.0, QColor(232, 236, 248, 248 if hover else 238))
+            chip.setColorAt(1.0, QColor(172, 184, 212, 248 if hover else 238))
+            painter.setPen(QPen(QColor(13, 13, 24, 190), 1.3))
+            painter.setBrush(chip)
+            painter.drawRoundedRect(cb, 2, 2)
 
-        # name (up to two lines)
+        # name (up to two lines). Checked names stay regular weight: synthetic bold (CJK fonts
+        # without a bold face) renders wider than its metrics and would spill out of the card.
         font = QFont(option.font)
-        if checked:
-            font.setBold(True)
         painter.setFont(font)
         fm = QFontMetrics(font)
-        text_w = r.width() - 8
+        text_w = r.width() - 10
         l1, l2 = self._split(fm, self.model.refs[row].name or "", text_w)
-        painter.setPen(QColor("#1d4fc4") if checked else QColor("#222"))
+        painter.setPen(QColor("#FFFFFF") if checked else QColor("#DCE3F2") if hover else QColor(theme.TEXT))
         y = tr.bottom() + 5
-        painter.drawText(QRect(r.left() + 4, y, text_w, fm.height()), Qt.AlignHCenter | Qt.AlignVCenter, l1)
+        painter.drawText(QRect(r.left() + 5, y, text_w, fm.height()), Qt.AlignHCenter | Qt.AlignVCenter, l1)
         if l2:
-            painter.drawText(QRect(r.left() + 4, y + fm.height(), text_w, fm.height()),
+            painter.drawText(QRect(r.left() + 5, y + fm.height(), text_w, fm.height()),
                              Qt.AlignHCenter | Qt.AlignVCenter, l2)
         painter.restore()
 

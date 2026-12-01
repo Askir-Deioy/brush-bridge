@@ -1,12 +1,14 @@
-# Brush Bridge 0.5 快速开始
+# Brush Bridge 0.6 快速开始
 
 ## 普通使用
 
 作者：askir。本软件完全免费。
 
-从 [GitHub Releases](https://github.com/Askir-Deioy/brush-bridge/releases/latest) 下载用户版 MSI 并双击安装。安装目录根部有 `BrushBridge.exe`，开始菜单也有快捷方式。便携 ZIP 解压后，直接运行根部的 `BrushBridge.exe`。
-
-打开发布目录 `BrushBridge/BrushBridge.exe`。拖入 ABR、SUT、Procreate 笔刷、画世界 Pro `.bru`、SAI2 工具/资源目录，或 `.brushpkg` 主存档；勾选笔刷，再选择目标文件格式并导出。
+1. 从 [GitHub Releases](https://github.com/Askir-Deioy/brush-bridge/releases/latest) 下载用户版 MSI 并双击安装（安装目录根部有 `BrushBridge.exe`），或直接解压便携 ZIP 后运行根部的 `BrushBridge.exe`。
+2. **01 选择笔刷文件**：点击“+ 打开笔刷文件...”，或把 ABR、SUT、Procreate、画世界 Pro `.bru`、SAI2 工具目录或 `.brushpkg` 主存档拖进窗口。
+3. **02 勾选笔刷**：支持名称搜索、分组树筛选、全选或反选。
+4. **03 选择目标格式**：选择目标格式或 `.brushpkg` 主存档，点 **开始转换** 并选择导出位置。
+5. **03 便捷工具 -> 独立取色器**：支持「吸色」屏幕放大镜取色、单次精确同步及「全程同步 CSP」双向实时同步（右键点击「吸色」可手动定位或重置 CSP 前景色块）。
 
 建议先导出一次“独立笔刷主存档”，以后从这份文件分别导出各软件版本。主存档不依赖源文件原来的位置，保留来源和素材，方便以后重新转换。
 

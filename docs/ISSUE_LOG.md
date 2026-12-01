@@ -1,6 +1,6 @@
 # 问题台账
 
-最后整理：2026-11-18。状态只在有证据时更新：`open`、`investigating`、`fixed_pending_real_app`、`verified`、`wont_fix`。
+最后整理：2026-12-01。状态只在有证据时更新：`open`、`investigating`、`fixed_pending_real_app`、`verified`、`wont_fix`。
 
 | 编号 | 状态 | 问题 | 当前证据 | 下一步 |
 |---|---|---|---|---|
@@ -20,6 +20,9 @@
 | BB-014 | fixed_pending_real_app | 色环渐变与色相指针存在约 30° 偏移 | 用户连续指出外环颜色位置错误；已确认渐变使用 180° 起点而指针使用 H=0 左上，改为 150° 起点使 H=0 落在红色段，0.5.14 升级为黑白双圈高反差指针 | 对照参考图检查左上红、顶部黄、右上绿、右侧青、下方蓝紫、左下品红的位置 |
 | BB-015 | fixed_pending_real_app | 双色板与存色板无法分开保存颜色 | 0.5.13 在每次鼠标移动时用上一帧颜色覆盖 `previous_color`，且点击双色板不切换槽位；0.5.14 将 `DualSwatch` 改为真正独立的「主色/副色」双槽位（点击切换编辑槽位、右上互换按钮、取色只改当前槽位），并新增 8 格独立持久化存色板 `SwatchPaletteBar` | 分别在主色、副色和 8 个独立存色格中保存与切换不同颜色确认 |
 | BB-016 | fixed_pending_real_app | V-HSV 取色器与 CSP 4.2 自动传色联动与 HEX 粘贴兼容 | 0.5.14 实测发现两处问题：(1) 125% Windows HiDPI 缩放下 Qt `mapToGlobal()` 逻辑坐标偏离物理像素导致 `Ctrl+F` 采到了 CSP 灰色背景 `#404040`；(2) 复制的 HEX 带前导 `#`（`#1E0172`）粘贴到 CSP 6 位 HEX 框后错位成 `01E017`。0.5.15 已改用 Win32 `ClientToScreen` 按 `devicePixelRatioF()` 换算精确物理像素并加 `GetPixel` 采样校验，同时复制输出为无 `#` 的 6 位纯 HEX（输入框兼容带/不带 `#`） | 在 125% DPI 本机实机测试 0.5.15 与 CSP 4.2.0.0 的自动同步（`Ctrl+F`）和直接粘贴 HEX |
+| BB-017 | fixed_pending_real_app | Procreate 转 Krita 笔刷无法涂出、需开关涂抹长度、动态纹理出现静态重复图案网格（`褶皱笔刷(1).brushset` #18/#24/#25/#31） | 已定位 3 处根因并在 0.5.20 修复、随 **0.6.0** 打包发布：(1) `procreate.py` 修正湿混启用条件及 `dynamicsMix=0`/`dynamicsLoad=0`(Disabled) 颜料量语义；(2) `krita.py` 为 `colorsmudge` 显式写入 `SmudgeRateUseNewEngine=true`、`SmudgeRateSmearAlpha=true`、`SmudgeRadiusVersion=2` 并禁止写出 `SmudgeRate=0` 的死涂抹预设；(3) `krita.py` 将 Procreate 稀疏暗底动态滚动纹理改用 `MaskingBrush`（双重笔刷遮罩）近似而非静态 `Texture/Pattern`。详见 `docs/feedback/2026-11-29-Procreate转Krita涂抹与动态纹理反馈.md`；已生成 `褶皱笔刷_0.5.20_修复测试.bundle` 并完成 0.6.0 全量回归 | 在 Krita 中导入 0.6.0 导出结果或 `褶皱笔刷_0.5.20_修复测试.bundle`，实机确认 #18、#24、#25、#31 及其他褶皱笔刷可直接绘制且无静态重复环形网格 |
+| BB-018 | fixed_pending_real_app | V-HSV 独立取色器自动同步重复触发两次；补充屏幕反向吸色与 CSP 全程双向同步 | 已在 **0.6.0** 修复并新增功能：(1) 去掉 `sync_to_target` 中的事件重入与冗余状态，改用单实例合并定时器 `_sync_timer`、`_syncing` 锁、`isModified()` 判断与同色短窗去重，单测确认只触发 1 次（手动点击「同步」仍强制执行）；(2) 新增带 `9×9` 放大镜的「吸色」反向屏幕取色按钮；(3) 新增下拉选项「全程同步 CSP」，支持自动差分/被动工具栏识别/右键手动定位 CSP 前景色块，通过 `7×7` 均匀色块双次轮询静默回写独立取色器且不回声触发 | 在本机 CSP 4.2 实机体验 0.6.0 取色器的单次同步、屏幕吸色与「全程同步 CSP」双向联动 |
+| BB-019 | fixed_pending_real_app | 笔刷名称含尾空格/尾点/特殊字符或 Windows 保留名导致导出失败（`jiama.abr` 转 SAI2 报 `Errno 2` 找不到 `安装说明.txt`） | 已在 **0.6.1** 全链路修复：(1) 确认属通病——`gui/app.py` 单笔刷默认保存路径未调用 `safe_filename()`，含 `/:*?"<>\|` 或 `NUL` 会影响全部目标格式；目录型导出（`sai2.py` 剥离 `.saitdat` 后直接建目录、`images.py` 无后缀目录）因 Windows 静默去除目录末尾空格/句点而直接触发 `Errno 2` 或 `files=[]`；(2) 加固 `safe_filename()`（截断后再去尾空格/句点、转义 `CON/PRN/AUX/NUL/COM1-9/LPT1-9`），新增 `safe_output_path()` 接入 `reporting.py`/`convert.py`，并在 `gui/app.py`、`sai2.py`、`images.py` 同步清洗；(3) `jiama.abr` 与 8 组边界名跨全部 11 种可写格式文件级导出回读通过，新增 3 项回归单测。详见 `docs/feedback/2026-12-01-笔刷名称尾空格与非法路径导出失败反馈.md` | 用 0.6.1 转换 `jiama.abr` 至 SAI2 后在 SAI2 中实际导入确认工具与笔尖可用 |
 
 ## 记录规则
 

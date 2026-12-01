@@ -1,13 +1,12 @@
 """Assemble the small end-user Windows package.
 
-The developer/evidence release is intentionally kept separate.  This folder is
+The developer/evidence release is intentionally kept separate. This folder is
 only the GUI, its PyInstaller runtime, the short instructions and the field
 test sheet that users can fill in.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import runpy
 import shutil
 import zipfile
@@ -68,25 +67,14 @@ def main() -> int:
             copy_file(source, out / name)
 
     files = sorted(path for path in out.rglob("*") if path.is_file())
-    (out / "SHA256SUMS.txt").write_text(
-        "\n".join(
-            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(out).as_posix()}"
-            for path in files
-            if path.name != "SHA256SUMS.txt"
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
     archive = out.parent / f"{out.name}.zip"
     if archive.exists():
         if not args.force:
             raise SystemExit(f"Refusing to overwrite existing user archive: {archive}; use --force")
         archive.unlink()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
-        for path in sorted(out.rglob("*")):
-            if path.is_file():
-                zf.write(path, path.relative_to(out.parent).as_posix())
+        for path in files:
+            zf.write(path, path.relative_to(out.parent).as_posix())
 
     print(f"User release: {out}")
     print(f"Archive: {archive}")

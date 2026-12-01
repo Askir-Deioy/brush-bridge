@@ -1081,54 +1081,96 @@ def brush_to_preset(b: Brush, prefix: str, used: set[str]) -> tuple[str, dict[st
     if c.fg_bg_jitter > 0:
         b.warn("Krita 普通笔刷没有“前景/背景色抖动”，已忽略。")
     if b.wet.enabled:
-        # Color Smudge engine; these keys are read identically by Krita 4.x and 5.x (legacy smudge engine).
         w = b.wet
-        params["paintop"] = "colorsmudge"
-        params["SmudgeRateMode"] = "0" if w.color_stretch > w.mix else "1"
-        _write_option(params, "SmudgeRate", checked=True, use_curve=False, value=_clamp(max(w.mix, w.color_stretch)))
-        _write_option(params, "ColorRate", checked=w.load > 0, use_curve=False, value=_clamp(w.load))
-        _write_option(params, "SmudgeRadius", checked=False, use_curve=False, value=0.0)
-        params.update({"MergedPaint": "false", "ColorSmudgeOverlay": "false"})
+        smudge_val = _clamp(max(w.mix, w.color_stretch))
+        color_val = _clamp(w.load)
+        if smudge_val > 0.001 or (b.source.format == "krita" and native.get("paintop") == "colorsmudge"):
+            # Color Smudge engine: explicitly write Krita 5 SmudgeRate flags so
+            # imported presets work immediately without toggling Smudge Length.
+            params["paintop"] = "colorsmudge"
+            params.pop("PaintOpAction", None)
+            params["SmudgeRateMode"] = "0" if w.color_stretch > w.mix else "1"
+            params["SmudgeRateSmearAlpha"] = "true"
+            params["SmudgeRateUseNewEngine"] = "true"
+            params["SmudgeRadiusVersion"] = "2"
+            _write_option(params, "SmudgeRate", checked=True, use_curve=False, value=smudge_val)
+            _write_option(params, "ColorRate", checked=color_val > 0.001, use_curve=False, value=color_val)
+            _write_option(params, "SmudgeRadius", checked=False, use_curve=False, value=0.0)
+            params.update({"MergedPaint": "false", "ColorSmudgeOverlay": "false"})
     b.warn_extras("Krita")
     if b.stabilization > 0 or b.taper_start > 0 or b.taper_end > 0:
         b.warn("防抖/起笔收笔不属于 Krita 笔刷预设，请在 Krita 工具选项中设置。")
 
     # -- texture --------------------------------------------------------------------------------
+    sparse_moving_grain: Optional[Texture] = None
     if b.texture is not None:
         t = b.texture
         tex_img = _limit(t.image.convert("L"), 2048)
-        pname = t.name or f"{b.name} texture"
-        pres = _Res("patterns", f"{prefix}{stem}_texture.png", _png_bytes(tex_img), pname)
-        resources.append(pres)
-        mode = _TEX_MODE_ALIASES.get(t.mode, t.mode)
-        mode_idx = _TEX_MODES.index(mode) if mode in _TEX_MODES else 0
-        if mode not in _TEX_MODES:
-            b.warn(f"纹理模式“{t.mode}”在 Krita 中没有对应项，已改为“相乘”。")
-        md5_raw = hashlib.md5(pres.data).digest()
-        params.update({
-            "Texture/Pattern/Enabled": "true", "Texture/Pattern/Scale": _num(max(0.01, t.scale)),
-            "Texture/Pattern/Brightness": _num(_clamp(t.brightness, -1, 1)),
-            "Texture/Pattern/Contrast": _num(1.0 + _clamp(t.contrast, -1, 1)),
-            "Texture/Pattern/NeutralPoint": "0.5", "Texture/Pattern/OffsetX": "0", "Texture/Pattern/OffsetY": "0",
-            "Texture/Pattern/isRandomOffsetX": "false", "Texture/Pattern/isRandomOffsetY": "false",
-            "Texture/Pattern/MaximumOffsetX": str(tex_img.width), "Texture/Pattern/MaximumOffsetY": str(tex_img.height),
-            "Texture/Pattern/CutoffLeft": "0", "Texture/Pattern/CutoffRight": "255", "Texture/Pattern/CutoffPolicy": "0",
-            "Texture/Pattern/Invert": _tf(t.invert), "Texture/Pattern/AutoInvertOnErase": "false",
-            "Texture/Pattern/UseSoftTexturing": "false", "Texture/Pattern/TexturingMode": str(mode_idx),
-            "Texture/Pattern/Name": pres.name, "Texture/Pattern/PatternFileName": pres.filename,
-            "Texture/Pattern/PatternMD5Sum": pres.md5,
-            # Krita 4 keys: base64 strings stored as bytearray params (i.e. base64 twice in the XML)
-            "Texture/Pattern/PatternMD5": base64.b64encode(md5_raw).decode("ascii"),
-            "Texture/Pattern/Pattern": base64.b64encode(pres.data).decode("ascii"),
-        })
-        types["Texture/Pattern/PatternMD5"] = "bytearray"
-        types["Texture/Pattern/Pattern"] = "bytearray"
-        _write_option(params, "Texture/Strength/", checked=True, use_curve=t.depth_dynamic.is_active(),
-                      value=_clamp(t.depth), sensors=_sensors_for_dynamic(t.depth_dynamic) or None)
+        tex_arr = np.asarray(tex_img, dtype=np.uint8)
+        # Procreate "Moving / Rolling" grains (per_tip=True) that are mostly
+        # black (>80% dark, mean < 40) represent per-dab dynamic shapes rather
+        # than canvas-locked seamless paper textures.  Writing them as Krita's
+        # static Texture/Pattern masks out >80% of the canvas and creates giant
+        # repeating wallpaper patterns.  Approximate them with Krita's
+        # MaskingBrush (dual brush) on pixel brushes instead.
+        is_sparse_moving = (
+            b.source.format != "krita"
+            and t.per_tip
+            and float(tex_arr.mean()) < 40.0
+            and float((tex_arr < 16).mean()) > 0.80
+        )
+        if is_sparse_moving and params.get("paintop") == "paintbrush" and b.dual is None:
+            sparse_moving_grain = t
+            b.warn("源笔刷的“动态/滚动稀疏纹理”无法直接用 Krita 的静态画布图案表达，"
+                   "已改用 Krita 双重笔刷遮罩（Masking Brush）近似随笔画移动的纹理。")
+        elif is_sparse_moving:
+            b.warn("源笔刷的“动态/滚动稀疏纹理”在 Krita 中无法与双重笔刷/涂抹引擎同时表达；"
+                   "为避免在画布上出现静态重复图案网格，已忽略该动态纹理。")
+        else:
+            pname = t.name or f"{b.name} texture"
+            pres = _Res("patterns", f"{prefix}{stem}_texture.png", _png_bytes(tex_img), pname)
+            resources.append(pres)
+            mode = _TEX_MODE_ALIASES.get(t.mode, t.mode)
+            mode_idx = _TEX_MODES.index(mode) if mode in _TEX_MODES else 0
+            if mode not in _TEX_MODES:
+                b.warn(f"纹理模式“{t.mode}”在 Krita 中没有对应项，已改为“相乘”。")
+            md5_raw = hashlib.md5(pres.data).digest()
+            params.update({
+                "Texture/Pattern/Enabled": "true", "Texture/Pattern/Scale": _num(max(0.01, t.scale)),
+                "Texture/Pattern/Brightness": _num(_clamp(t.brightness, -1, 1)),
+                "Texture/Pattern/Contrast": _num(1.0 + _clamp(t.contrast, -1, 1)),
+                "Texture/Pattern/NeutralPoint": "0.5", "Texture/Pattern/OffsetX": "0", "Texture/Pattern/OffsetY": "0",
+                "Texture/Pattern/isRandomOffsetX": "false", "Texture/Pattern/isRandomOffsetY": "false",
+                "Texture/Pattern/MaximumOffsetX": str(tex_img.width), "Texture/Pattern/MaximumOffsetY": str(tex_img.height),
+                "Texture/Pattern/CutoffLeft": "0", "Texture/Pattern/CutoffRight": "255", "Texture/Pattern/CutoffPolicy": "0",
+                "Texture/Pattern/Invert": _tf(t.invert), "Texture/Pattern/AutoInvertOnErase": "false",
+                "Texture/Pattern/UseSoftTexturing": "false", "Texture/Pattern/TexturingMode": str(mode_idx),
+                "Texture/Pattern/Name": pres.name, "Texture/Pattern/PatternFileName": pres.filename,
+                "Texture/Pattern/PatternMD5Sum": pres.md5,
+                # Krita 4 keys: base64 strings stored as bytearray params (i.e. base64 twice in the XML)
+                "Texture/Pattern/PatternMD5": base64.b64encode(md5_raw).decode("ascii"),
+                "Texture/Pattern/Pattern": base64.b64encode(pres.data).decode("ascii"),
+            })
+            types["Texture/Pattern/PatternMD5"] = "bytearray"
+            types["Texture/Pattern/Pattern"] = "bytearray"
+            _write_option(params, "Texture/Strength/", checked=True, use_curve=t.depth_dynamic.is_active(),
+                          value=_clamp(t.depth), sensors=_sensors_for_dynamic(t.depth_dynamic) or None)
 
     # -- dual brush -> masking brush -----------------------------------------------------------
-    if b.dual is not None:
-        d = b.dual
+    effective_dual = b.dual
+    if effective_dual is None and sparse_moving_grain is not None:
+        g_img = _limit(sparse_moving_grain.image.convert("L"), 1024)
+        if sparse_moving_grain.invert:
+            g_img = ImageOps.invert(g_img)
+        effective_dual = DualTip(
+            image=g_img,
+            size_px=max(1.0, b.size_px),
+            spacing=spacing,
+            mode=sparse_moving_grain.mode if sparse_moving_grain.mode in _MASK_OPS_FROM else "multiply",
+            name=sparse_moving_grain.name or f"{b.name} grain",
+        )
+    if effective_dual is not None:
+        d = effective_dual
         mres, mtype, mside = _tip_resource(Brush(name=f"{b.name} mask", spacing=d.spacing), [d.image],
                                            stem + "_mask", prefix)
         resources.append(mres)

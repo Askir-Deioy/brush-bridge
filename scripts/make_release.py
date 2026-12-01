@@ -1,6 +1,5 @@
 """Assemble a local reviewable Windows release, sources, notices and evidence."""
 import argparse
-import hashlib
 import importlib.metadata
 import json
 from pathlib import Path
@@ -52,11 +51,6 @@ def main():
     verification = root / "examples/verification"
     if (verification / "compatibility.json").is_file():
         shutil.copy2(verification / "compatibility.json", evidence / "compatibility.json")
-    for source, dest in ((".cache/test-final.txt", "test-results.txt"),
-                         (".cache/test-results.xml", "test-results.xml"),
-                         (".cache/frozen-smoke-release/packaged-smoke.json", "packaged-smoke.json"),
-                         (".cache/frozen-smoke-release/gui/window.png", "界面检查.png")):
-        shutil.copy2(root / source, evidence / dest)
     public_roundtrip = root / ".cache/public-roundtrips/public-roundtrips.json"
     if public_roundtrip.is_file():
         shutil.copy2(public_roundtrip, evidence / "public-roundtrips.json")
@@ -103,9 +97,6 @@ def main():
         "BrushBridgeCLI/BrushBridgeCLI.exe 是命令行入口；整个发布目录只对应一个 ZIP。"
         "主存档示例为程序生成的原创控制样本。本包不附带 Procreate 官方笔尖库或商业笔刷。\n",
         encoding="utf-8")
-    files = sorted(f for f in out.rglob("*") if f.is_file())
-    (out / "SHA256SUMS.txt").write_text("\n".join(f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(out).as_posix()}"
-                                                  for f in files) + "\n", encoding="utf-8")
     archive = out.parent / (out.name + ".zip")
     if archive.exists():
         if not args.force:

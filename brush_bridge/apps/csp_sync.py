@@ -1,15 +1,17 @@
 """Windows helpers for synchronizing the standalone V-HSV color picker with CSP and Photoshop.
 
-Clip Studio Paint (CSP) does not expose an internal plugin SDK for setting the
-active foreground color.  However, CSP provides a built-in command
-``applicationscreeneyecolorpicker`` ("获得屏幕颜色" / Pick screen color) whose
-keyboard shortcut is stored in the user's CELSYS shortcut SQLite database
-(``Shortcut/default.khc``).
-
-When CSP is running on Windows, triggering that shortcut while CSP is active
-arms CSP's screen eyedropper. Photoshop uses its built-in ``I`` eyedropper
-tool. Both paths click the physical Win32 screen coordinate of our active
-color swatch and leave focus inside the target application.
+Supports:
+1. Picker -> CSP / Photoshop synchronization via configured screen eyedropper shortcut
+   (``Shortcut/default.khc`` ``applicationscreeneyecolorpicker`` for CSP, ``I`` -> ``B`` for PS).
+2. Reverse screen eyedropper: physical multi-monitor screen capture via Win32 GDI ``BitBlt`` so
+   any screen pixel can be sampled at 100% HiDPI precision.
+3. Live bidirectional CSP sync ("全程同步 CSP"):
+   - Automatically locates CSP's solid foreground color swatch via before/after frame diff during
+     Picker -> CSP sync, OR passively detects a compact uniform swatch change in CSP's UI docks,
+     OR accepts a manual 1-click anchor point.
+   - Polls a 7x7 neighborhood at the anchor (verifying window ownership via ``WindowFromPoint``
+     and patch uniformity) to mirror CSP color changes back into the standalone picker without
+     stealing focus or causing feedback loops.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ import sys
 import time
 from typing import Optional
 
+import numpy as np
+
 log = logging.getLogger(__name__)
 
 # CSP modifier bitmask in Shortcut/default.khc:
@@ -32,6 +36,7 @@ MOD_ALT = 1
 MOD_SHIFT = 2
 MOD_CTRL = 4
 
+VK_LBUTTON = 0x01
 VK_MENU = 0x12     # Alt
 VK_SHIFT = 0x10    # Shift
 VK_CONTROL = 0x11  # Ctrl
@@ -39,6 +44,16 @@ VK_CONTROL = 0x11  # Ctrl
 KEYEVENTF_KEYUP = 0x0002
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
+
+SRCCOPY = 0x00CC0020
+BI_RGB = 0
+DIB_RGB_COLORS = 0
+GA_ROOT = 2
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 SPECIAL_VK = {
     "F1": 0x70, "F2": 0x71, "F3": 0x72, "F4": 0x73,
@@ -50,6 +65,29 @@ SPECIAL_VK = {
     "[": 0xDB, "]": 0xDD, "\\": 0xDC, ";": 0xBA, "'": 0xDE,
     ",": 0xBC, ".": 0xBE, "/": 0xBF, "-": 0xBD, "=": 0xBB, "`": 0xC0,
 }
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", wintypes.DWORD * 3),
+    ]
 
 
 def default_khc_path() -> Optional[Path]:
@@ -68,11 +106,7 @@ def default_khc_path() -> Optional[Path]:
 
 
 def read_csp_screen_picker_shortcut(khc_path: Optional[Path] = None) -> Optional[tuple[str, int]]:
-    """Read the user's configured shortcut for ``applicationscreeneyecolorpicker``.
-
-    Returns ``(key_str, modifier_mask)`` such as ``("F", 4)`` for ``Ctrl+F``,
-    or ``None`` if no shortcut is assigned or the file cannot be read.
-    """
+    """Read the user's configured shortcut for ``applicationscreeneyecolorpicker``."""
     path = khc_path or default_khc_path()
     if path is None or not path.is_file():
         return None
@@ -147,14 +181,7 @@ def client_to_physical_screen(
     logical_y: float,
     dpr: float = 1.0,
 ) -> tuple[int, int]:
-    """Convert a Qt client-area logical point into physical Win32 screen pixels.
-
-    On HiDPI Windows systems (e.g., 125% / 150% scaling), Qt6 returns logical
-    DIPs from ``QWidget.mapToGlobal()`` while Win32 ``SetCursorPos()`` expects
-    physical pixels.  Converting the DPR-scaled client offset through Win32
-    ``ClientToScreen`` produces the exact physical pixel on any DPI or
-    multi-monitor arrangement.
-    """
+    """Convert a Qt client-area logical point into physical Win32 screen pixels."""
     if sys.platform != "win32" or not hwnd:
         return round(logical_x * dpr), round(logical_y * dpr)
     user32 = ctypes.windll.user32
@@ -162,6 +189,131 @@ def client_to_physical_screen(
     if user32.ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(pt)):
         return int(pt.x), int(pt.y)
     return round(logical_x * dpr), round(logical_y * dpr)
+
+
+def get_physical_cursor_pos() -> Optional[tuple[int, int]]:
+    """Return physical Win32 cursor coordinates ``(x, y)``."""
+    if sys.platform != "win32":
+        return None
+    pt = wintypes.POINT()
+    if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return None
+
+
+def is_mouse_button_down() -> bool:
+    """True when the physical left mouse button / pen tip is currently pressed."""
+    if sys.platform != "win32":
+        return False
+    return bool(ctypes.windll.user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+
+
+def get_window_rect(hwnd: int) -> Optional[tuple[int, int, int, int]]:
+    """Return physical Win32 ``(left, top, right, bottom)`` for ``hwnd``."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    user32 = ctypes.windll.user32
+    if not user32.IsWindow(wintypes.HWND(hwnd)) or user32.IsIconic(wintypes.HWND(hwnd)):
+        return None
+    rc = wintypes.RECT()
+    if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc)):
+        return None
+    if rc.right <= rc.left or rc.bottom <= rc.top:
+        return None
+    return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+
+
+def is_foreground_window(hwnd: int) -> bool:
+    """True if ``hwnd`` (or a child/owned popup of the same root) is the active foreground window."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    fg = user32.GetForegroundWindow()
+    if not fg:
+        return False
+    if int(fg) == int(hwnd):
+        return True
+    root = user32.GetAncestor(wintypes.HWND(fg), GA_ROOT)
+    return int(root or 0) == int(hwnd)
+
+
+def is_point_on_window(hwnd: int, x: int, y: int) -> bool:
+    """Return True when physical screen point ``(x, y)`` is visibly owned by ``hwnd`` (not covered)."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    hit = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+    if not hit:
+        return False
+    if int(hit) == int(hwnd):
+        return True
+    root = user32.GetAncestor(hit, GA_ROOT)
+    if int(root or 0) == int(hwnd):
+        return True
+    # Also accept owned floating palette tool windows belonging to the same process (e.g. undocked CSP Color Wheel)
+    pid_hit = wintypes.DWORD()
+    pid_target = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hit, ctypes.byref(pid_hit))
+    user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid_target))
+    return bool(pid_hit.value and pid_hit.value == pid_target.value)
+
+
+def capture_screen_rect_rgb(left: int, top: int, width: int, height: int) -> Optional[np.ndarray]:
+    """Capture physical screen rectangle ``(left, top, width, height)`` as an ``(H, W, 3)`` uint8 RGB array."""
+    if sys.platform != "win32" or width <= 0 or height <= 0:
+        return None
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    hdc_screen = user32.GetDC(0)
+    if not hdc_screen:
+        return None
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+    if not hdc_mem:
+        user32.ReleaseDC(0, hdc_screen)
+        return None
+    bmi = _BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = int(width)
+    bmi.bmiHeader.biHeight = -int(height)  # top-down DIB
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 32
+    bmi.bmiHeader.biCompression = BI_RGB
+    bits = ctypes.c_void_p()
+    hbmp = gdi32.CreateDIBSection(hdc_mem, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits), None, 0)
+    if not hbmp or not bits.value:
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(0, hdc_screen)
+        return None
+    old = gdi32.SelectObject(hdc_mem, hbmp)
+    try:
+        if not gdi32.BitBlt(hdc_mem, 0, 0, int(width), int(height), hdc_screen, int(left), int(top), SRCCOPY):
+            return None
+        buf = (ctypes.c_ubyte * (width * height * 4)).from_address(bits.value)
+        bgra = np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 4))
+        # Convert BGRA -> contiguous RGB copy before GDI objects are freed
+        return bgra[:, :, 2::-1].copy()
+    finally:
+        gdi32.SelectObject(hdc_mem, old)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(0, hdc_screen)
+
+
+def capture_virtual_screen() -> Optional[tuple[tuple[int, int, int, int], np.ndarray]]:
+    """Capture the full physical virtual desktop ``((x0, y0, w, h), rgb_array)``."""
+    if sys.platform != "win32":
+        return None
+    user32 = ctypes.windll.user32
+    x0 = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+    y0 = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+    w = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+    h = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+    rgb = capture_screen_rect_rgb(x0, y0, w, h)
+    if rgb is None:
+        return None
+    return (x0, y0, w, h), rgb
 
 
 def read_screen_pixel(x: int, y: int) -> Optional[tuple[int, int, int]]:
@@ -182,6 +334,259 @@ def read_screen_pixel(x: int, y: int) -> Optional[tuple[int, int, int]]:
         user32.ReleaseDC(0, hdc)
 
 
+def read_uniform_patch_rgb(
+    x: int,
+    y: int,
+    radius: int = 3,
+    max_spread: int = 3,
+) -> Optional[tuple[int, int, int]]:
+    """Read a ``(2*radius+1)^2`` patch around ``(x, y)`` and return ``(r, g, b)`` only if flat/uniform."""
+    side = radius * 2 + 1
+    patch = capture_screen_rect_rgb(int(x) - radius, int(y) - radius, side, side)
+    if patch is None or patch.shape[:2] != (side, side):
+        return None
+    spread = int(np.max(patch.max(axis=(0, 1)).astype(np.int16) - patch.min(axis=(0, 1)).astype(np.int16)))
+    if spread > max_spread:
+        return None
+    c = patch[radius, radius]
+    return int(c[0]), int(c[1]), int(c[2])
+
+
+# ---------------------------------------------------------------------------------------------
+# CSP Foreground Swatch Anchor Calibration & Diff Detection (pure NumPy, unit-testable)
+# ---------------------------------------------------------------------------------------------
+def make_anchor_from_point(win_rect: tuple[int, int, int, int], px: int, py: int) -> dict:
+    """Store physical point ``(px, py)`` relative to the nearest corner of ``win_rect``."""
+    left, top, right, bottom = win_rect
+    mid_x = (left + right) / 2.0
+    mid_y = (top + bottom) / 2.0
+    right_side = px >= mid_x
+    bottom_side = py >= mid_y
+    corner = ("b" if bottom_side else "t") + ("r" if right_side else "l")
+    ref_x = right if right_side else left
+    ref_y = bottom if bottom_side else top
+    return {"corner": corner, "dx": int(px - ref_x), "dy": int(py - ref_y)}
+
+
+def resolve_anchor_point(win_rect: tuple[int, int, int, int], anchor: dict) -> Optional[tuple[int, int]]:
+    """Resolve an anchor dict back into physical screen coordinates ``(px, py)``."""
+    if not isinstance(anchor, dict):
+        return None
+    corner = str(anchor.get("corner", ""))
+    if corner not in ("tl", "tr", "bl", "br"):
+        return None
+    try:
+        dx = int(anchor["dx"])
+        dy = int(anchor["dy"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    left, top, right, bottom = win_rect
+    ref_x = right if corner.endswith("r") else left
+    ref_y = bottom if corner.startswith("b") else top
+    px, py = ref_x + dx, ref_y + dy
+    if not (left + 2 <= px <= right - 3 and top + 2 <= py <= bottom - 3):
+        return None
+    return px, py
+
+
+def _box_erode_bool(mask: np.ndarray, k: int = 9) -> np.ndarray:
+    """Fast pure-NumPy 2D ``k x k`` binary erosion (True where entire ``k x k`` window is True)."""
+    h, w = mask.shape
+    if h < k or w < k:
+        return np.zeros_like(mask, dtype=bool)
+    pad_h = np.zeros((h, w + 1), dtype=np.int32)
+    pad_h[:, 1:] = np.cumsum(mask.astype(np.int32), axis=1)
+    row_sum = pad_h[:, k:] - pad_h[:, :-k]  # (h, w - k + 1)
+
+    pad_v = np.zeros((h + 1, w - k + 1), dtype=np.int32)
+    pad_v[1:, :] = np.cumsum(row_sum, axis=0)
+    box_sum = pad_v[k:, :] - pad_v[:-k, :]  # (h - k + 1, w - k + 1)
+
+    out = np.zeros_like(mask, dtype=bool)
+    r = k // 2
+    out[r:r + box_sum.shape[0], r:r + box_sum.shape[1]] = (box_sum == k * k)
+    return out
+
+
+def _mask_excluded_rects(
+    mask: np.ndarray,
+    win_rect: tuple[int, int, int, int],
+    exclude_rects: list[tuple[int, int, int, int]],
+    margin: int = 8,
+) -> None:
+    left, top, _right, _bottom = win_rect
+    h, w = mask.shape
+    for ex_l, ex_t, ex_r, ex_b in exclude_rects:
+        x0 = max(0, ex_l - margin - left)
+        y0 = max(0, ex_t - margin - top)
+        x1 = min(w, ex_r + margin - left)
+        y1 = min(h, ex_b + margin - top)
+        if x1 > x0 and y1 > y0:
+            mask[y0:y1, x0:x1] = False
+
+
+def locate_csp_swatch_from_diff(
+    before_rgb: np.ndarray,
+    after_rgb: np.ndarray,
+    win_rect: tuple[int, int, int, int],
+    target_rgb: tuple[int, int, int],
+    exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
+) -> Optional[dict]:
+    """Locate CSP's foreground color swatch by finding a solid uniform square that changed to ``target_rgb``."""
+    if before_rgb is None or after_rgb is None or before_rgb.shape != after_rgb.shape:
+        return None
+    h, w, _ = after_rgb.shape
+    if h < 20 or w < 20:
+        return None
+
+    tgt = np.asarray(target_rgb, dtype=np.int16)[None, None, :]
+    after16 = after_rgb.astype(np.int16)
+    before16 = before_rgb.astype(np.int16)
+
+    match_target = np.max(np.abs(after16 - tgt), axis=2) <= 4
+    changed = np.max(np.abs(after16 - before16), axis=2) >= 6
+    cand = match_target & changed
+    if exclude_rects:
+        _mask_excluded_rects(cand, win_rect, list(exclude_rects))
+
+    # Require a 9x9 completely solid matching-and-changed interior
+    core = _box_erode_bool(cand, k=9)
+    if not np.any(core):
+        return None
+
+    # Also verify local neighbor smoothness (rejects noisy dithered patterns)
+    flat_h = np.max(np.abs(after16[:, 1:, :] - after16[:, :-1, :]), axis=2) <= 2
+    flat_v = np.max(np.abs(after16[1:, :, :] - after16[:-1, :, :]), axis=2) <= 2
+    flat = np.zeros((h, w), dtype=bool)
+    flat[:-1, :-1] = flat_h[:-1, :] & flat_v[:, :-1]
+    core &= _box_erode_bool(flat, k=9)
+    if not np.any(core):
+        return None
+
+    ys, xs = np.nonzero(core)
+    # Prefer candidates in CSP's left or right UI dock strips (within 380px of window left/right edge)
+    # and with compact swatch dimensions rather than a huge flooded canvas fill.
+    dock_margin = min(420, max(120, int(w * 0.30)))
+    in_dock = (xs < dock_margin) | (xs > (w - dock_margin))
+    if np.any(in_dock):
+        ys, xs = ys[in_dock], xs[in_dock]
+
+    # Group into coarse 32px spatial bins to isolate individual swatches (e.g. Toolbar swatch vs Color Wheel swatch)
+    bins: dict[tuple[int, int], list[int]] = {}
+    for idx in range(len(xs)):
+        key = (int(xs[idx]) // 36, int(ys[idx]) // 36)
+        bins.setdefault(key, []).append(idx)
+
+    best_center: Optional[tuple[int, int]] = None
+    best_score = -1e9
+    for indices in bins.values():
+        bx = xs[indices]
+        by = ys[indices]
+        span_x = int(bx.max() - bx.min()) + 9
+        span_y = int(by.max() - by.min()) + 9
+        # CSP's Main Color swatch is typically 14..64 px across; reject giant canvas rectangles > 96px
+        if span_x > 96 or span_y > 96:
+            continue
+        aspect = max(span_x, span_y) / max(1.0, min(span_x, span_y))
+        if aspect > 3.2:
+            continue
+        cx = int(np.median(bx))
+        cy = int(np.median(by))
+        edge_dist = min(cx, w - 1 - cx)
+        # Prefer larger clean core count (up to ~28x28) near window left/right dock
+        score = min(len(indices), 450) * 2.0 - edge_dist * 0.25 - abs(span_x - span_y) * 3.0
+        if score > best_score:
+            best_score = score
+            best_center = (cx, cy)
+
+    if best_center is None:
+        return None
+    left, top, _r, _b = win_rect
+    return make_anchor_from_point(win_rect, left + best_center[0], top + best_center[1])
+
+
+def locate_csp_swatch_passive_change(
+    prev_rgb: np.ndarray,
+    curr_rgb: np.ndarray,
+    win_rect: tuple[int, int, int, int],
+    exclude_rects: tuple[tuple[int, int, int, int], ...] = (),
+) -> Optional[tuple[dict, tuple[int, int, int]]]:
+    """Passively detect CSP's foreground color swatch when the artist changes color in CSP first."""
+    if prev_rgb is None or curr_rgb is None or prev_rgb.shape != curr_rgb.shape:
+        return None
+    h, w, _ = curr_rgb.shape
+    if h < 30 or w < 30:
+        return None
+
+    prev16 = prev_rgb.astype(np.int16)
+    curr16 = curr_rgb.astype(np.int16)
+    changed = np.max(np.abs(curr16 - prev16), axis=2) >= 10
+    if exclude_rects:
+        _mask_excluded_rects(changed, win_rect, list(exclude_rects))
+
+    # Restrict passive scan to left/right dock strips so painting strokes on the central canvas never match
+    dock_w = min(400, max(90, int(w * 0.26)))
+    if w > dock_w * 2 + 40:
+        changed[:, dock_w:w - dock_w] = False
+    # Exclude top title/menubar (top 28px)
+    changed[:min(28, h), :] = False
+
+    if not np.any(changed):
+        return None
+
+    flat_curr = np.zeros((h, w), dtype=bool)
+    flat_curr[:-1, :-1] = (
+        (np.max(np.abs(curr16[:-1, 1:, :] - curr16[:-1, :-1, :]), axis=2) <= 1)
+        & (np.max(np.abs(curr16[1:, :-1, :] - curr16[:-1, :-1, :]), axis=2) <= 1)
+    )
+    flat_prev = np.zeros((h, w), dtype=bool)
+    flat_prev[:-1, :-1] = (
+        (np.max(np.abs(prev16[:-1, 1:, :] - prev16[:-1, :-1, :]), axis=2) <= 1)
+        & (np.max(np.abs(prev16[1:, :-1, :] - prev16[:-1, :-1, :]), axis=2) <= 1)
+    )
+
+    core = _box_erode_bool(changed & flat_curr & flat_prev, k=11)
+    if not np.any(core):
+        return None
+
+    ys, xs = np.nonzero(core)
+    bins: dict[tuple[int, int], list[int]] = {}
+    for idx in range(len(xs)):
+        key = (int(xs[idx]) // 36, int(ys[idx]) // 36)
+        bins.setdefault(key, []).append(idx)
+
+    best: Optional[tuple[int, int]] = None
+    best_score = -1e9
+    for indices in bins.values():
+        if len(indices) < 9:
+            continue
+        bx, by = xs[indices], ys[indices]
+        span_x = int(bx.max() - bx.min()) + 11
+        span_y = int(by.max() - by.min()) + 11
+        if span_x > 64 or span_y > 64 or span_x < 12 or span_y < 12:
+            continue
+        aspect = max(span_x, span_y) / max(1.0, min(span_x, span_y))
+        if aspect > 2.2:
+            continue
+        cx, cy = int(np.median(bx)), int(np.median(by))
+        edge_dist = min(cx, w - 1 - cx)
+        score = min(len(indices), 350) * 2.0 - edge_dist * 0.35 - abs(span_x - span_y) * 4.0
+        if score > best_score:
+            best_score = score
+            best = (cx, cy)
+
+    if best is None:
+        return None
+    cx, cy = best
+    c = curr_rgb[cy, cx]
+    rgb = (int(c[0]), int(c[1]), int(c[2]))
+    left, top, _r, _b = win_rect
+    return make_anchor_from_point(win_rect, left + cx, top + cy), rgb
+
+
+# ---------------------------------------------------------------------------------------------
+# Window discovery & active eyedropper sync
+# ---------------------------------------------------------------------------------------------
 def find_csp_window(exclude_hwnd: int = 0) -> Optional[int]:
     """Return the top-level HWND of a running Clip Studio Paint window on Windows."""
     if sys.platform != "win32":
@@ -254,10 +659,12 @@ def sync_color_to_csp(
     exclude_hwnd: int = 0,
     expected_rgb: Optional[tuple[int, int, int]] = None,
     freeze_seconds: float = 0.6,
+    capture_anchor_out: Optional[dict] = None,
 ) -> tuple[bool, str]:
     """Trigger CSP's screen eyedropper shortcut and sample ``(swatch_x, swatch_y)``.
 
-    Returns ``(ok, status_message)``.
+    When ``capture_anchor_out`` is provided and ``expected_rgb`` is set, also captures before/after
+    snapshots of CSP's window to auto-locate CSP's foreground color swatch for bidirectional sync.
     """
     if sys.platform != "win32":
         return False, "当前系统不支持 Win32 联动（已复制 HEX）"
@@ -274,9 +681,6 @@ def sync_color_to_csp(
     if vk is None:
         return False, f"不支持的快捷键 {format_shortcut(sc)}（已复制 HEX）"
 
-    # Optional sanity check on the screen pixel before firing the eyedropper:
-    # if DPI/coordinate rounding landed slightly off the swatch, try a tiny
-    # local search around (swatch_x, swatch_y) to lock onto the exact swatch.
     target_x, target_y = int(swatch_x), int(swatch_y)
     if expected_rgb is not None:
         got = read_screen_pixel(target_x, target_y)
@@ -292,10 +696,34 @@ def sync_color_to_csp(
                     continue
                 break
 
-    return _sync_screen_picker(
+    before_rgb = None
+    csp_rect = None
+    excl = ()
+    if capture_anchor_out is not None and expected_rgb is not None:
+        csp_rect = get_window_rect(hwnd)
+        picker_rect = get_window_rect(exclude_hwnd) if exclude_hwnd else None
+        excl = (picker_rect,) if picker_rect else ()
+        if csp_rect is not None:
+            l0, t0, r0, b0 = csp_rect
+            before_rgb = capture_screen_rect_rgb(l0, t0, r0 - l0, b0 - t0)
+
+    ok, msg = _sync_screen_picker(
         hwnd, target_x, target_y, shortcut=sc, expected_rgb=expected_rgb,
         freeze_seconds=freeze_seconds, restore_key=None, label="CSP",
     )
+
+    if ok and before_rgb is not None and csp_rect is not None and expected_rgb is not None:
+        if freeze_seconds < 0.05:
+            time.sleep(0.03)
+        l0, t0, r0, b0 = csp_rect
+        after_rgb = capture_screen_rect_rgb(l0, t0, r0 - l0, b0 - t0)
+        if after_rgb is not None:
+            anchor = locate_csp_swatch_from_diff(before_rgb, after_rgb, csp_rect, expected_rgb, excl)
+            if anchor is not None:
+                capture_anchor_out["anchor"] = anchor
+                capture_anchor_out["hwnd"] = hwnd
+
+    return ok, msg
 
 
 def sync_color_to_photoshop(
@@ -333,8 +761,6 @@ def _sync_screen_picker(
     if vk is None:
         return False, f"不支持的快捷键 {format_shortcut(shortcut)}（已复制 HEX）"
 
-    # Save current cursor and clipping state so the artist's pen/mouse returns
-    # seamlessly, even when another tablet event arrives during the transfer.
     orig_pt = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(orig_pt))
     old_clip = wintypes.RECT()
@@ -344,7 +770,6 @@ def _sync_screen_picker(
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)  # SW_RESTORE
 
-    # Bring CSP to foreground so it receives the screen eyedropper shortcut.
     user32.SetForegroundWindow(hwnd)
     time.sleep(0.03)
 
@@ -365,9 +790,6 @@ def _sync_screen_picker(
     for m_vk in reversed(mods_down):
         user32.keybd_event(m_vk, 0, KEYEVENTF_KEYUP, 0)
 
-    # Wait briefly for the target to enter screen eyedropper mode, then move to
-    # the physical swatch pixel.  ClipCursor holds a pen-generated cursor at
-    # the exact pixel while the synthetic click is delivered.
     try:
         time.sleep(0.045)
         user32.SetCursorPos(target_x, target_y)

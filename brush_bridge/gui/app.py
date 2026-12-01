@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 import traceback
 import threading
 import json
@@ -11,21 +12,39 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from PIL import Image
-from PySide6.QtCore import QObject, QPoint, QRect, QRunnable, QSettings, QSize, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import (QBrush, QColor, QConicalGradient, QFont, QFontDatabase, QIcon, QImage,
-                           QPainter, QPen, QPixmap)
+from PySide6.QtCore import (
+    QEasingCurve, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QRunnable, QSettings, QSize, QSizeF, Qt,
+    QThreadPool, QTimer, QVariantAnimation, Signal,
+)
+from PySide6.QtGui import (
+    QBrush, QColor, QConicalGradient, QCursor, QFont, QFontDatabase, QGuiApplication, QIcon, QImage,
+    QPainter, QPainterPath, QPen, QPixmap,
+)
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-    QDialogButtonBox, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
+    QDialogButtonBox, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton,
     QSizePolicy, QSplitter, QStackedLayout, QCheckBox, QTabWidget, QTextBrowser, QVBoxLayout, QWidget, QSpinBox,
 )
 
 from .. import __version__
 from ..apps.csp_sync import (
+    capture_screen_rect_rgb,
+    capture_virtual_screen,
     client_to_physical_screen,
+    find_csp_window,
     format_shortcut,
+    get_physical_cursor_pos,
+    get_window_rect,
+    is_foreground_window,
+    is_mouse_button_down,
+    is_point_on_window,
+    locate_csp_swatch_passive_change,
+    make_anchor_from_point,
     parse_shortcut_text,
     read_csp_screen_picker_shortcut,
+    read_screen_pixel,
+    read_uniform_patch_rgb,
+    resolve_anchor_point,
     sync_color_to_csp,
     sync_color_to_photoshop,
 )
@@ -38,6 +57,7 @@ from ..core.plugin import FileInfo, app as plugin_app, codecs, load_plugins
 from ..core.system import export_dir, open_in_explorer, safe_filename
 from .brush_grid import (THUMB, BrushGridView, BrushListModel, GroupTree, PixmapCache, ThumbnailLoader,
                          pil_to_qimage)
+from . import theme
 
 log = logging.getLogger(__name__)
 
@@ -64,27 +84,7 @@ EXPORT_VERSIONS = {
 def codec_label(c) -> str:
     return CODEC_LABELS.get(c.id, c.name)
 
-STYLE = """
-QWidget { font-size: 13px; }
-QMainWindow, QTabWidget::pane { background: #f6f6f8; }
-QTabBar::tab { padding: 8px 18px; font-size: 14px; }
-QTabBar::tab:selected { font-weight: bold; }
-QListWidget#sources { background: white; border: 1px solid #ddd; border-radius: 6px; padding: 4px; }
-QListWidget#sources::item { padding: 7px 6px; border-radius: 4px; }
-QListWidget#sources::item:selected { background: #2f6fed; color: white; }
-QTreeWidget#groups { background: white; border: 1px solid #ddd; border-radius: 6px; padding: 4px; }
-QTreeWidget#groups::item { padding: 4px 2px; }
-QTreeWidget#groups::item:selected { background: #2f6fed; color: white; border-radius: 4px; }
-QListView#grid { background: white; border: 1px solid #ddd; border-radius: 6px; }
-QPushButton { padding: 6px 14px; border-radius: 5px; border: 1px solid #c8c8d0; background: white; }
-QPushButton:hover { background: #eef2fb; }
-QPushButton#primary { background: #2f6fed; color: white; border: none; font-size: 15px; font-weight: bold; padding: 10px 26px; }
-QPushButton#primary:hover { background: #255bd0; }
-QPushButton#primary:disabled { background: #a9bde8; }
-QLabel#title { font-size: 16px; font-weight: bold; }
-QLabel#hint { color: #777; }
-QFrame#drop { border: 2px dashed #9aa7c2; border-radius: 12px; background: white; }
-"""
+# All styling lives in ``theme.py`` (palette, QSS, star field, dark title bar).
 
 
 # ---------------------------------------------------------------------------------------------
@@ -183,6 +183,34 @@ def result_dialog(parent, ok: bool, message: str, files: list[Path]):
 
     box.finished.connect(on_finished)
     box.open()
+    theme.apply_dark_title_bar(box)
+
+
+def _section_header(index_code: str, title_text: str) -> tuple[QHBoxLayout, QLabel]:
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    badge = QLabel(index_code)
+    badge.setObjectName("sectionIndex")
+    row.addWidget(badge)
+    title = QLabel(title_text)
+    title.setObjectName("title")
+    row.addWidget(title)
+    line = QFrame()
+    line.setFrameShape(QFrame.HLine)
+    line.setStyleSheet(f"background: {theme.STARDUST}; max-height: 1px; border: none;")
+    row.addWidget(line, 1)
+    return row, title
+
+
+class PosterEmblem(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(26, 26)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        theme.paint_poster_emblem(p, QRectF(self.rect()))
+        p.end()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -203,53 +231,64 @@ class TransferPage(QWidget):
         self.model.checkedChanged.connect(self._update_count)
 
         root = QHBoxLayout(self)
+        root.setContentsMargins(2, 8, 2, 2)
         split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
         root.addWidget(split)
 
         # --- left: sources
         left = QWidget()
         lv = QVBoxLayout(left)
-        lv.setContentsMargins(0, 0, 0, 0)
-        t = QLabel("① 选择笔刷文件")
-        t.setObjectName("title")
-        lv.addWidget(t)
+        lv.setContentsMargins(0, 0, 4, 0)
+        lv.setSpacing(10)
+        s1_row, _ = _section_header("01", "选择笔刷文件")
+        lv.addLayout(s1_row)
         self.sources = QListWidget()
         self.sources.setObjectName("sources")
+        self.sources.viewport().setAutoFillBackground(False)
         self.sources.currentItemChanged.connect(self._source_changed)
         lv.addWidget(self.sources, 1)
-        add = QPushButton("＋ 打开笔刷文件…")
+        add = QPushButton("+ 打开笔刷文件...")
         add.clicked.connect(self._open_dialog)
         lv.addWidget(add)
-        h = QLabel("提示：也可以把笔刷文件或文件夹\n直接拖进这个窗口（比如从 iPad\n传过来的 Procreate 笔刷）。\n无需安装目标软件即可转换。")
+        h = QLabel("提示：可直接把笔刷文件或文件夹拖入窗口（如 iPad 传来的 Procreate 笔刷），无需安装目标软件即可转换。")
         h.setObjectName("hint")
+        h.setWordWrap(True)
         lv.addWidget(h)
         split.addWidget(left)
 
         # --- right: brushes + target
         right = QWidget()
         rv = QVBoxLayout(right)
-        rv.setContentsMargins(0, 0, 0, 0)
+        rv.setContentsMargins(4, 0, 0, 0)
+        rv.setSpacing(10)
         head = QHBoxLayout()
-        self.title = QLabel("② 勾选要转换的笔刷")
+        head.setSpacing(8)
+        badge2 = QLabel("02")
+        badge2.setObjectName("sectionIndex")
+        head.addWidget(badge2)
+        self.title = QLabel("勾选要转换的笔刷")
         self.title.setObjectName("title")
         head.addWidget(self.title, 1)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("🔍 搜索笔刷名称")
+        self.search.setPlaceholderText("按名称筛选笔刷...")
         self.search.textChanged.connect(self._filter)
         self.search.setMaximumWidth(220)
         head.addWidget(self.search)
         rv.addLayout(head)
 
-        thumbnail_label = QLabel("卡片显示原笔刷缩略图。请在目标软件中试画以查看转换效果。")
+        thumbnail_label = QLabel("卡片显示原笔刷缩略图，请在目标软件中试画以确认转换效果。")
         thumbnail_label.setObjectName("hint")
         rv.addWidget(thumbnail_label)
 
         self.grid = BrushGridView(self.model, parent=self)
         self.grid.setObjectName("grid")
+        self.grid.viewport().setAutoFillBackground(False)
         self.grid.checkAllRequested.connect(lambda: self._check_all(True))
         self.proxy = self.grid.proxy
         self.group = GroupTree()
-        self.group.groupChanged.connect(self._filter)
+        self.group.viewport().setAutoFillBackground(False)
+        self.group.groupChanged.connect(self._filter_with_transition)
         self.group.setVisible(False)
         body = QSplitter(Qt.Horizontal)
         body.setChildrenCollapsible(False)
@@ -261,7 +300,7 @@ class TransferPage(QWidget):
         self.status = QLabel("")
         self.status.setObjectName("hint")
         rv.addWidget(self.status)
-        self.export_progress.connect(lambda done, total: self.status.setText(f"已处理 {done}/{total} 支笔刷…"))
+        self.export_progress.connect(lambda done, total: self.status.setText(f"已处理 {done}/{total} 支笔刷..."))
 
         sel = QHBoxLayout()
         for text, fn, tip in (("全选", lambda: self._check_all(True), "勾选当前显示的全部笔刷"),
@@ -276,37 +315,49 @@ class TransferPage(QWidget):
         inspect.clicked.connect(self._inspect_brush)
         sel.addWidget(inspect)
         self.count = QLabel("已选 0 个")
+        self.count.setObjectName("count")
         sel.addWidget(self.count)
         rv.addLayout(sel)
 
-        line = QFrame()
-        line.setFrameShape(QFrame.HLine)
-        rv.addWidget(line)
+        # 03 lives in its own Constructivist focal block
+        action = QFrame()
+        action.setObjectName("actionBar")
+        self.action_bar = action
+        av = QVBoxLayout(action)
+        av.setContentsMargins(16, 12, 16, 12)
+        av.setSpacing(8)
         tgt = QHBoxLayout()
-        t3 = QLabel("③ 选择目标格式")
+        tgt.setSpacing(10)
+        badge3 = QLabel("03")
+        badge3.setObjectName("sectionIndex")
+        tgt.addWidget(badge3)
+        t3 = QLabel("选择目标格式")
         t3.setObjectName("title")
         tgt.addWidget(t3)
         self.target = QComboBox()
         self.target.setMinimumWidth(320)
-        self.target.setMinimumHeight(34)
+        self.target.setMinimumHeight(38)
         tgt.addWidget(self.target, 1)
         self.go = QPushButton("开始转换")
         self.go.setObjectName("primary")
         self.go.setMinimumWidth(180)
+        self.go.setCursor(Qt.PointingHandCursor)
         self.go.clicked.connect(self._go)
         tgt.addWidget(self.go)
         self.cancel_event = threading.Event()
         self.cancel_button = QPushButton("取消")
         self.cancel_button.setEnabled(False)
+        self.cancel_button.setMinimumHeight(38)
         self.cancel_button.clicked.connect(self.cancel_event.set)
         tgt.addWidget(self.cancel_button)
-        rv.addLayout(tgt)
+        av.addLayout(tgt)
         self.capabilities = QLabel("")
         self.capabilities.setWordWrap(True)
         self.capabilities.setObjectName("hint")
-        rv.addWidget(self.capabilities)
+        av.addWidget(self.capabilities)
         self.ignore_optional = QCheckBox("允许忽略缺失颗粒（在报告中记录）")
-        rv.addWidget(self.ignore_optional)
+        av.addWidget(self.ignore_optional)
+        rv.addWidget(action)
         self.target.currentIndexChanged.connect(self._target_changed)
         split.addWidget(right)
         split.setSizes([260, 900])
@@ -323,7 +374,7 @@ class TransferPage(QWidget):
         f = it.font()
         f.setBold(True)
         it.setFont(f)
-        it.setForeground(QColor("#666"))
+        it.setForeground(QColor(theme.TEXT_3))
         self.sources.addItem(it)
 
     def _rebuild_sources(self):
@@ -334,7 +385,7 @@ class TransferPage(QWidget):
         if self.files:
             for f in self.files:
                 n = f.info.brush_count if f.info else 0
-                it = QListWidgetItem(f"📄 {f.path.name}" + (f"（{n}）" if n >= 0 else ""))
+                it = QListWidgetItem(f"{f.path.name}" + (f"  [{n}]" if n >= 0 else ""))
                 it.setData(ROLE_SRC, ("file", f))
                 it.setToolTip(str(f.path))
                 self.sources.addItem(it)
@@ -440,7 +491,7 @@ class TransferPage(QWidget):
         self.source_token += 1
         token = self.source_token
         self.model.set_refs([], None)
-        self.title.setText(f"② 勾选要转换的笔刷 — {cur.text()}")
+        self.title.setText(f"勾选要转换的笔刷 // {cur.text()}")
         self.status.setText("正在读取笔刷列表…")
 
         def work():
@@ -485,6 +536,11 @@ class TransferPage(QWidget):
         self._update_count()
         self._filter()
         self.grid.scrollToTop()
+        theme.fade_in_widget(self.grid.viewport(), duration_ms=155, start_opacity=0.22)
+
+    def _filter_with_transition(self, *_):
+        self._filter()
+        theme.fade_in_widget(self.grid.viewport(), duration_ms=130, start_opacity=0.35)
 
     # selection -------------------------------------------------------------------------------
     def _filter(self, *_):
@@ -523,7 +579,8 @@ class TransferPage(QWidget):
         kind, obj = data
         if kind == "codec":
             ext = obj.extensions[0] if obj.extensions else ""
-            default = export_dir("导出") / (refs[0].name if len(refs) == 1 else f"BrushBridge_{len(refs)}笔刷")
+            default_name = safe_filename(refs[0].name) if len(refs) == 1 else f"BrushBridge_{len(refs)}笔刷"
+            default = export_dir("导出") / default_name
             path, _ = QFileDialog.getSaveFileName(self, "选择导出位置", str(default) + ext,
                                                   f"{codec_label(obj)} (*{ext})")
             if not path:
@@ -603,7 +660,8 @@ class DropZone(QFrame):
         super().__init__()
         self.setObjectName("drop")
         self.setAcceptDrops(True)
-        self.setMinimumHeight(140)
+        self.setMinimumHeight(150)
+        self.setProperty("active", False)
         lay = QVBoxLayout(self)
         lab = QLabel(text)
         lab.setAlignment(Qt.AlignCenter)
@@ -612,11 +670,24 @@ class DropZone(QFrame):
         lab.setFont(f)
         lay.addWidget(lab)
 
+    def _set_active(self, on: bool):
+        if bool(self.property("active")) != on:
+            self.setProperty("active", on)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
+            self._set_active(True)
+
+    def dragLeaveEvent(self, e):
+        self._set_active(False)
+        super().dragLeaveEvent(e)
 
     def dropEvent(self, e):
+        self._set_active(False)
         self.dropped.emit([Path(u.toLocalFile()) for u in e.mimeData().urls() if u.isLocalFile()])
         e.acceptProposedAction()
 
@@ -627,16 +698,18 @@ class DiagnosePage(QWidget):
         self.win = win
         self.info: Optional[FileInfo] = None
         v = QVBoxLayout(self)
-        t = QLabel("笔刷导入不进去？在这里检查并自动修复")
-        t.setObjectName("title")
-        v.addWidget(t)
-        self.zone = DropZone("把导入失败的笔刷文件拖到这里\n（或点击下面的按钮选择文件）")
+        v.setContentsMargins(2, 8, 2, 2)
+        v.setSpacing(12)
+        s_diag, _ = _section_header("02", "笔刷导入诊断与修复")
+        v.addLayout(s_diag)
+        self.zone = DropZone("把导入失败的笔刷文件拖到这里\n或点击下方按钮选择文件")
         self.zone.dropped.connect(lambda ps: ps and self.check(ps[0]))
         v.addWidget(self.zone)
         pick = QPushButton("选择文件…")
         pick.clicked.connect(self._pick)
         v.addWidget(pick, 0, Qt.AlignLeft)
         self.report = QTextBrowser()
+        self.report.viewport().setAutoFillBackground(False)
         v.addWidget(self.report, 1)
         self.fixes = QHBoxLayout()
         v.addLayout(self.fixes)
@@ -661,22 +734,27 @@ class DiagnosePage(QWidget):
             if w:
                 w.deleteLater()
         if info is None:
-            self.report.setHtml(f"<h3>{path.name}</h3><p>❌ 无法识别这个文件。支持的格式：</p><ul>" +
+            self.report.setHtml(f"<h3 style='color:{theme.TEXT}'>{path.name}</h3>"
+                                f"<p style='color:#FCA5A5'>[无法识别] <span style='color:{theme.TEXT_2}'>支持的格式：</span></p>"
+                                f"<ul style='color:{theme.TEXT}'>" +
                                 "".join(f"<li>{c.name}</li>" for c in codecs()) + "</ul>")
             return
-        rows = "".join(f"<tr><td style='color:#666;padding-right:12px'>{k}</td><td>{v}</td></tr>" for k, v in
+        rows = "".join(f"<tr><td style='color:{theme.TEXT_2};padding:3px 14px 3px 0'>{k}</td>"
+                       f"<td style='color:{theme.TEXT};padding:3px 0'>{v}</td></tr>" for k, v in
                        [("格式", info.format_name), ("版本", info.version or "—"),
                         ("笔刷数量", str(info.brush_count) if info.brush_count >= 0 else "—"), *info.details.items()])
-        html = f"<h3>{path.name}</h3><table>{rows}</table>"
+        html = f"<h3 style='color:{theme.TEXT}'>{path.name}</h3><table>{rows}</table>"
         if info.problems:
-            html += "<h4>⚠️ 发现的问题</h4><ul>" + "".join(f"<li>{p}</li>" for p in info.problems) + "</ul>"
+            html += (f"<h4 style='color:#FBBF77'>[!] 发现的问题</h4><ul style='color:{theme.TEXT}'>"
+                     + "".join(f"<li>{p}</li>" for p in info.problems) + "</ul>")
         else:
-            html += "<p>✅ 没有发现兼容性问题。如果仍然导入失败，请确认是拖到了正确的面板（例如 CSP 要拖到「辅助工具」面板）。</p>"
+            html += (f"<p style='color:#86EFAC'>[OK] 没有发现兼容性问题。<span style='color:{theme.TEXT_2}'>"
+                     "如果仍然导入失败，请确认是拖到了正确的面板（例如 CSP 要拖到「辅助工具」面板）。</span></p>")
         if info.fixes:
-            html += "<p>可以点击下面的按钮自动修复：</p>"
+            html += f"<p style='color:{theme.TEXT_2}'>可以点击下面的按钮自动修复：</p>"
         self.report.setHtml(html)
         for fx in info.fixes:
-            b = QPushButton(f"🔧 {fx.title}")
+            b = QPushButton(f"修复: {fx.title}")
             b.setToolTip(fx.description)
             b.clicked.connect(lambda _=False, fx=fx: self._apply(path, fx))
             self.fixes.addWidget(b)
@@ -696,28 +774,6 @@ class DiagnosePage(QWidget):
 # ---------------------------------------------------------------------------------------------
 # Page 3: convenience tools
 # ---------------------------------------------------------------------------------------------
-UTILITY_STYLE = """
-QWidget#utilityPage { background: #f3f5fa; color: #1d293b; }
-QLabel#utilityTitle { font-size: 24px; font-weight: bold; }
-QFrame[utilityCard="true"] { background: #ffffff; border: 1px solid #dce2ed; border-radius: 12px; }
-QFrame#utilityPicker { background: #edf2ff; border-color: #d7e2fc; }
-QLabel[cardTitle="true"] { font-size: 16px; font-weight: bold; }
-QLabel[cardHint="true"] { color: #526077; }
-QFrame#utilityHue { border-radius: 23px;
-    background: qconicalgradient(cx: 0.5, cy: 0.5, angle: 120, stop: 0 #e5687e,
-                  stop: 0.17 #a17ae7, stop: 0.34 #6189e5, stop: 0.51 #4bb5bd,
-                  stop: 0.68 #77b777, stop: 0.85 #edbc60, stop: 1 #e5687e); }
-QFrame#utilityHueCenter { background: #edf2ff; border-radius: 15px; }
-QLineEdit { background: #ffffff; color: #1d293b; border: 1px solid #cbd4e2;
-            border-radius: 6px; padding: 7px 9px; }
-QLineEdit:focus, QPushButton:focus { border-color: #2f6fed; }
-QWidget#utilityList { background: #f7f9fc; border: 1px solid #dce2ed; border-radius: 8px; }
-QPushButton { color: #25344c; border-color: #cbd4e2; padding: 7px 12px; }
-QPushButton:disabled { background: #f1f4f8; color: #6b7587; border-color: #e0e6ef; }
-QPushButton#utilityOpenPicker { background: #245bd3; color: #ffffff; border-color: #245bd3; font-weight: bold; }
-QPushButton#utilityOpenPicker:hover { background: #1948b6; }
-QPushButton#utilityOpenPicker:focus { border-color: #163879; }
-"""
 
 
 class UtilityPage(QWidget):
@@ -731,14 +787,12 @@ class UtilityPage(QWidget):
         self.settings = QSettings("BrushBridge", "BrushBridge")
         self.setObjectName("utilityPage")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setStyleSheet(UTILITY_STYLE)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 22)
+        root.setContentsMargins(4, 10, 4, 4)
         root.setSpacing(14)
-        title = QLabel("便捷工具")
-        title.setObjectName("utilityTitle")
-        root.addWidget(title)
+        title_row, _ = _section_header("03", "便捷工具 // LOCAL ADAPTERS & COLOR INSTRUMENT")
+        root.addLayout(title_row)
 
         cards = QGridLayout()
         cards.setSpacing(14)
@@ -747,7 +801,7 @@ class UtilityPage(QWidget):
         cards.setRowStretch(1, 1)
         root.addLayout(cards, 1)
 
-        setup, setup_body = self._card("SAI2 连接")
+        setup, setup_body = self._card("01 / SAI2 连接")
         cards.addWidget(setup, 0, 0)
         self.exe_path = QLineEdit(str(self.settings.value("sai2/exe", "")))
         self.exe_path.setPlaceholderText("sai2.exe 的路径")
@@ -756,7 +810,7 @@ class UtilityPage(QWidget):
         setup_body.addWidget(self.exe_path)
 
         path_row = QHBoxLayout()
-        browse = QPushButton("浏览…")
+        browse = QPushButton("浏览...")
         browse.clicked.connect(self._browse_exe)
         path_row.addWidget(browse)
         load = QPushButton("读取本地笔刷")
@@ -770,10 +824,10 @@ class UtilityPage(QWidget):
         self.status.setWordWrap(True)
         setup_body.addWidget(self.status)
 
-        picker, picker_body = self._card("独立取色器")
+        picker, picker_body = self._card("02 / 独立取色器")
         picker.setObjectName("utilityPicker")
         cards.addWidget(picker, 0, 1)
-        picker_hint = QLabel("使用 V-HSV 色环选色，或从屏幕拾取颜色。")
+        picker_hint = QLabel("V-HSV 色环选色、屏幕吸色与 CSP 双向联动。")
         picker_hint.setProperty("cardHint", True)
         picker_hint.setWordWrap(True)
         picker_intro = QHBoxLayout()
@@ -789,10 +843,12 @@ class UtilityPage(QWidget):
         picker_body.addStretch(1)
         open_picker = QPushButton("打开取色器")
         open_picker.setObjectName("utilityOpenPicker")
+        open_picker.setCursor(Qt.PointingHandCursor)
         open_picker.clicked.connect(self._open_picker)
         picker_body.addWidget(open_picker, 0, Qt.AlignLeft)
 
-        library, library_body = self._card("SAI2 笔刷管理")
+        library, library_body = self._card("03 / SAI2 笔刷管理")
+        self._glass_cards = [setup, picker, library]
         cards.addWidget(library, 1, 0, 1, 2)
         list_panel = QWidget()
         list_panel.setObjectName("utilityList")
@@ -805,6 +861,7 @@ class UtilityPage(QWidget):
 
         self.brushes = QListWidget()
         self.brushes.setObjectName("sources")
+        self.brushes.viewport().setAutoFillBackground(False)
         self.brushes.setAccessibleName("SAI2 本地笔刷")
         self.brushes.setMinimumHeight(140)
         self.brush_views.addWidget(self.brushes)
@@ -938,62 +995,6 @@ class UtilityPage(QWidget):
                                         QMessageBox.warning(self, "SAI2 导出失败", msg)))
 
 
-PICKER_STYLE = """
-QDialog {
-    background: #2b2b2b;
-    color: #e0e0e0;
-    font-size: 12px;
-}
-QWidget {
-    color: #e0e0e0;
-    font-size: 12px;
-}
-QLabel#hint {
-    color: #b8b8b8;
-    font-family: "Consolas", "Microsoft YaHei UI";
-    font-size: 12px;
-}
-QLabel#status {
-    color: #8f9ba8;
-    font-size: 11px;
-}
-QPushButton {
-    background: #3a3a3a;
-    color: #e4e4e4;
-    border: 1px solid #525252;
-    border-radius: 4px;
-    padding: 3px 8px;
-    font-size: 12px;
-}
-QPushButton:hover {
-    background: #484848;
-    border-color: #686868;
-}
-QPushButton:pressed {
-    background: #2e2e2e;
-}
-QComboBox, QLineEdit, QSpinBox {
-    background: #222222;
-    color: #eaeaea;
-    border: 1px solid #4c4c4c;
-    border-radius: 3px;
-    padding: 2px 4px;
-    font-size: 12px;
-}
-QComboBox::drop-down {
-    border: none;
-    width: 16px;
-}
-QComboBox QAbstractItemView {
-    background: #2b2b2b;
-    color: #eaeaea;
-    selection-background-color: #2f6fed;
-}
-QCheckBox {
-    spacing: 4px;
-    font-size: 12px;
-}
-"""
 
 
 class HueRingWidget(QWidget):
@@ -1032,11 +1033,11 @@ class HueRingWidget(QWidget):
                            (3/6, "#00ffff"), (4/6, "#00ff00"), (5/6, "#ffff00"), (1.0, "#ff0000")):
             gradient.setColorAt(pos, QColor(color))
         p.setBrush(QBrush(gradient))
-        p.setPen(QPen(QColor("#181818"), 1))
+        p.setPen(QPen(QColor("#14151A"), 1))
         p.drawEllipse(cx - outer_r, cy - outer_r, outer_d, outer_d)
 
-        p.setBrush(QColor("#232323"))
-        p.setPen(QPen(QColor("#181818"), 1))
+        p.setBrush(QColor(theme.NEUTRAL_CANVAS))
+        p.setPen(QPen(QColor("#14151A"), 1))
         p.drawEllipse(cx - inner_r, cy - inner_r, inner_d, inner_d)
 
         angle = math.radians(self.hue - 150.0)
@@ -1063,15 +1064,18 @@ class HueRingWidget(QWidget):
         if event.button() == Qt.LeftButton and self._is_on_ring(event.position().x(), event.position().y()):
             self._dragging = True
             self._set_from_pos(event.position().x(), event.position().y())
+            event.accept()
 
     def mouseMoveEvent(self, event):
         if self._dragging and (event.buttons() & Qt.LeftButton):
             self._set_from_pos(event.position().x(), event.position().y())
+            event.accept()
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self._dragging:
             self._dragging = False
             self._set_from_pos(event.position().x(), event.position().y())
+            event.accept()
             self.committed.emit()
 
     def _set_from_pos(self, x, y):
@@ -1130,15 +1134,18 @@ class SaturationValueWidget(QWidget):
         if event.button() == Qt.LeftButton:
             self._dragging = True
             self._set_from_pos(event.position().x(), event.position().y())
+            event.accept()
 
     def mouseMoveEvent(self, event):
         if self._dragging and (event.buttons() & Qt.LeftButton):
             self._set_from_pos(event.position().x(), event.position().y())
+            event.accept()
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self._dragging:
             self._dragging = False
             self._set_from_pos(event.position().x(), event.position().y())
+            event.accept()
             self.committed.emit()
 
     def _set_from_pos(self, x, y):
@@ -1160,6 +1167,14 @@ class ColorWheelWidget(QWidget):
 
     def sizeHint(self) -> QSize:
         return QSize(260, 260)
+
+    def paintEvent(self, _event):
+        # Low-saturation neutral grey canvas: no blue cast around the colours being judged.
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(QColor(theme.NEUTRAL_EDGE), 1))
+        p.setBrush(QColor(theme.NEUTRAL_CANVAS))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 2, 2)
 
     def resizeEvent(self, event):
         side = min(self.width(), self.height())
@@ -1191,7 +1206,7 @@ class DualSwatch(QWidget):
         self.slot_colors = [QColor("#FF0000"), QColor("#FFFFFF")]
         self.active_slot = 0
         self.setFixedSize(62, 42)
-        self.setToolTip("左键点击主色/副色切换编辑槽位；点击右上 ⇄ 互换主副色；双击打开数值输入")
+        self.setToolTip("左键点击主色/副色切换编辑槽位；点击右上角主副切换；双击打开数值输入")
 
     @property
     def current(self) -> QColor:
@@ -1302,7 +1317,7 @@ class SwatchPaletteBar(QWidget):
         self.selected_index = 0
         self.setFixedHeight(22)
         self.setMinimumWidth(160)
-        self.setToolTip("独立存色格：左键点击已存色格读取颜色；点击空格、右键点击任意格或点右侧「＋」将当前颜色存入该格")
+        self.setToolTip("独立存色格：左键点击已存色格读取颜色；点击空格、右键点击任意格或点右侧「+ 存色」将当前颜色存入该格")
 
     def load_from_list(self, items: list):
         for i in range(min(self.count, len(items))):
@@ -1365,11 +1380,11 @@ class SwatchPaletteBar(QWidget):
                 rgb = vhsv_to_rgb8(*hsv)
                 p.setBrush(QColor(*rgb))
             else:
-                p.setBrush(QColor("#202020"))
+                p.setBrush(QColor(theme.NEUTRAL_CANVAS))
             if i == self.selected_index:
-                p.setPen(QPen(QColor("#dcdcdc"), 1.4))
+                p.setPen(QPen(QColor("#E6EBF5"), 1.6))
             else:
-                p.setPen(QPen(QColor("#4a4a4a"), 1.0))
+                p.setPen(QPen(QColor("#3A3D48"), 1.0))
             p.drawRoundedRect(r, 3, 3)
 
 
@@ -1391,7 +1406,7 @@ class ColorInputDialog(QDialog):
     def __init__(self, parent=None, rgb=(255, 0, 0)):
         super().__init__(parent)
         self.setWindowTitle("输入颜色")
-        self.setStyleSheet(PICKER_STYLE)
+        self.setStyleSheet(theme.picker_qss())
         self.setMinimumWidth(280)
         root = QVBoxLayout(self)
         grid = QGridLayout()
@@ -1427,7 +1442,7 @@ class ColorInputDialog(QDialog):
     def _sync_hex(self):
         color = QColor(self.spins["r"].value(), self.spins["g"].value(), self.spins["b"].value())
         self.hex_edit.setText(_format_csp_hex(color))
-        self.preview.setStyleSheet(f"background:{color.name()}; border:1px solid #555;")
+        self.preview.setStyleSheet(f"background:{color.name()}; border:1px solid {theme.NEUTRAL_EDGE}; border-radius:5px;")
 
     def _sync_rgb(self):
         color = _parse_hex_color(self.hex_edit.text())
@@ -1440,20 +1455,188 @@ class ColorInputDialog(QDialog):
         return tuple(self.spins[key].value() for key in "rgb")
 
 
+class ScreenEyedropperOverlay(QWidget):
+    """Full-desktop click-catcher with 9x9 zoomed pixel loupe for reverse screen color picking."""
+
+    colorHovered = Signal(int, int, int)
+    colorPicked = Signal(int, int, int, int, int)  # r, g, b, phys_x, phys_y
+    cancelled = Signal()
+
+    def __init__(self, hint_text: str = "左键吸取颜色 · 右键或 Esc 取消"):
+        super().__init__(None)
+        self._hint_text = hint_text
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CrossCursor)
+
+        # Capture the clean physical desktop BEFORE showing the overlay
+        self._phys_capture = capture_virtual_screen()
+        screen = QGuiApplication.primaryScreen()
+        vgeo = screen.virtualGeometry() if screen is not None else QRect(0, 0, 1920, 1080)
+        self.setGeometry(vgeo)
+        self._qt_fallback = (
+            screen.grabWindow(0).toImage() if (self._phys_capture is None and screen is not None) else None
+        )
+
+        self._cursor_local = self.mapFromGlobal(QCursor.pos())
+        self._current_phys = get_physical_cursor_pos() or (QCursor.pos().x(), QCursor.pos().y())
+        self._current_rgb = self._sample_rgb(*self._current_phys)
+
+    def _sample_rgb(self, phys_x: int, phys_y: int) -> tuple[int, int, int]:
+        if self._phys_capture is not None:
+            (x0, y0, w, h), arr = self._phys_capture
+            ix = max(0, min(w - 1, int(phys_x - x0)))
+            iy = max(0, min(h - 1, int(phys_y - y0)))
+            c = arr[iy, ix]
+            return int(c[0]), int(c[1]), int(c[2])
+        if self._qt_fallback is not None and not self._qt_fallback.isNull():
+            ix = max(0, min(self._qt_fallback.width() - 1, int(phys_x)))
+            iy = max(0, min(self._qt_fallback.height() - 1, int(phys_y)))
+            col = self._qt_fallback.pixelColor(ix, iy)
+            return col.red(), col.green(), col.blue()
+        got = read_screen_pixel(phys_x, phys_y)
+        return got if got is not None else (0, 0, 0)
+
+    def _sample_patch(self, phys_x: int, phys_y: int, half: int = 4) -> list[list[tuple[int, int, int]]]:
+        rows = []
+        for dy in range(-half, half + 1):
+            row = []
+            for dx in range(-half, half + 1):
+                row.append(self._sample_rgb(phys_x + dx, phys_y + dy))
+            rows.append(row)
+        return rows
+
+    def mouseMoveEvent(self, event):
+        self._cursor_local = event.position().toPoint()
+        phys = get_physical_cursor_pos()
+        if phys is None:
+            gp = event.globalPosition().toPoint()
+            phys = (gp.x(), gp.y())
+        self._current_phys = phys
+        rgb = self._sample_rgb(*phys)
+        if rgb != self._current_rgb:
+            self._current_rgb = rgb
+            self.colorHovered.emit(*rgb)
+        self.update()
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            phys = get_physical_cursor_pos() or self._current_phys
+            rgb = self._sample_rgb(*phys)
+            self.hide()
+            self.colorPicked.emit(rgb[0], rgb[1], rgb[2], int(phys[0]), int(phys[1]))
+            self.close()
+            event.accept()
+            return
+        if event.button() == Qt.RightButton:
+            self.hide()
+            self.cancelled.emit()
+            self.close()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.hide()
+            self.cancelled.emit()
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        # Alpha=1 intercepts mouse clicks on Windows without tinting the live screen visibly
+        p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+
+        # Magnifier loupe card near cursor
+        cell = 11
+        half = 4
+        grid_px = (half * 2 + 1) * cell  # 99px
+        card_w, card_h = grid_px + 18, grid_px + 54
+        cx, cy = self._cursor_local.x(), self._cursor_local.y()
+        lx = cx + 22 if cx + 22 + card_w < self.width() - 8 else cx - 22 - card_w
+        ly = cy + 22 if cy + 22 + card_h < self.height() - 8 else cy - 22 - card_h
+        card = QRectF(lx, ly, card_w, card_h)
+
+        p.setPen(QPen(QColor(155, 205, 255, 130), 1.2))
+        p.setBrush(QColor(6, 14, 30, 232))
+        p.drawRoundedRect(card, 12, 12)
+
+        patch = self._sample_patch(*self._current_phys, half=half)
+        gx0 = int(card.left()) + 9
+        gy0 = int(card.top()) + 9
+        p.setPen(QPen(QColor(255, 255, 255, 22), 0.6))
+        for ry, row in enumerate(patch):
+            for rx, (cr, cg, cb) in enumerate(row):
+                p.setBrush(QColor(cr, cg, cb))
+                p.drawRect(gx0 + rx * cell, gy0 + ry * cell, cell, cell)
+
+        # Highlight center target pixel
+        center_r = QRect(gx0 + half * cell, gy0 + half * cell, cell, cell)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 220), 2.2))
+        p.drawRect(center_r.adjusted(-1, -1, 1, 1))
+        p.setPen(QPen(QColor(255, 255, 255, 245), 1.4))
+        p.drawRect(center_r)
+
+        # Swatch dot + HEX readout + short hint
+        r, g, b = self._current_rgb
+        hex_str = f"#{r:02X}{g:02X}{b:02X}"
+        sw = QRectF(card.left() + 10, gy0 + grid_px + 8, 16, 16)
+        p.setPen(QPen(QColor(255, 255, 255, 160), 1.0))
+        p.setBrush(QColor(r, g, b))
+        p.drawRoundedRect(sw, 4, 4)
+
+        f = QFont("Consolas", 10)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor(theme.TEXT))
+        p.drawText(QRectF(sw.right() + 6, sw.top() - 1, card_w - 36, 18), Qt.AlignVCenter | Qt.AlignLeft, hex_str)
+
+        f2 = QFont("Microsoft YaHei UI", 8)
+        p.setFont(f2)
+        p.setPen(QColor(theme.TEXT_2))
+        p.drawText(
+            QRectF(card.left() + 6, sw.bottom() + 2, card_w - 12, 18),
+            Qt.AlignCenter,
+            self._hint_text,
+        )
+        p.end()
+
+
 class ColorPickerDialog(QDialog):
-    """Independent SAI-like V-HSV picker with CSP foreground synchronization."""
+    """Independent SAI-like V-HSV picker with reverse screen eyedropper & bidirectional CSP sync."""
+
+    SYNC_MODES = (
+        "自动同步 CSP",
+        "全程同步 CSP",
+        "自动同步 Photoshop",
+        "手动同步",
+        "仅复制",
+    )
+    MODE_AUTO_CSP = 0
+    MODE_LIVE_CSP = 1
+    MODE_AUTO_PS = 2
+    MODE_MANUAL = 3
+    MODE_COPY_ONLY = 4
 
     def __init__(self, parent=None, embedded=False):
         super().__init__(parent)
         self.embedded = embedded
         self.settings = QSettings("BrushBridge", "BrushBridge")
         self.setWindowTitle("V-HSV 色轮 · CSP 联动")
-        self.setStyleSheet(PICKER_STYLE)
+        self.setStyleSheet(theme.picker_qss())
         if not embedded:
             self.setWindowFlag(Qt.Tool, True)
             self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-        self.setMinimumSize(250, 340)
-        self.resize(310, 420)
+        self.setMinimumSize(268, 346)
+        self.resize(386, 438)
 
         # Two independent V-HSV slots for Main Color (0) and Sub Color (1)
         self._slot_hsv: list[list[float]] = [[0.0, 1.0, 1.0], [0.0, 0.0, 1.0]]
@@ -1461,9 +1644,30 @@ class ColorPickerDialog(QDialog):
         self._last_color = QColor("#FF0000")
         self.previous_color = QColor("#FFFFFF")
         self._input_dialog = None
+        self._eyedropper_overlay: Optional[ScreenEyedropperOverlay] = None
         self._updating = False
         self._pending_fields = {}
         self._field_commit_scheduled = False
+
+        # Coalesced single-shot sync timer + re-entrancy guard
+        self._syncing = False
+        self._last_auto_synced: Optional[tuple[int, tuple[int, int, int]]] = None
+        self._last_auto_sync_ts = 0.0
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setInterval(30)
+        self._sync_timer.timeout.connect(self._run_auto_sync)
+
+        # Bidirectional ("全程同步 CSP") state
+        self._csp_anchor: Optional[dict] = self._load_saved_csp_anchor()
+        self._poll_pause_until = 0.0
+        self._csp_candidate_rgb: Optional[tuple[int, int, int]] = None
+        self._anchor_miss_count = 0
+        self._prev_csp_frame = None
+        self._last_passive_scan_ts = 0.0
+        self._csp_poll_timer = QTimer(self)
+        self._csp_poll_timer.setInterval(240)
+        self._csp_poll_timer.timeout.connect(self._poll_csp_foreground_color)
 
         saved_sc = str(self.settings.value("picker/csp_shortcut", "")).strip()
         self.csp_shortcut = parse_shortcut_text(saved_sc) if saved_sc else read_csp_screen_picker_shortcut()
@@ -1481,7 +1685,7 @@ class ColorPickerDialog(QDialog):
         self.square.committed.connect(self._on_pick_committed)
         root.addWidget(self.wheel, 1)
 
-        # Row 1: Dual swatch (Main / Sub) + HSV summary + inline HEX + numeric toggle
+        # Row 1: Dual swatch (Main / Sub) + HSV summary + inline HEX + screen eyedropper + numeric toggle
         summary = QHBoxLayout()
         summary.setSpacing(6)
         self.swatch = DualSwatch(self)
@@ -1502,7 +1706,7 @@ class ColorPickerDialog(QDialog):
         hex_prefix.setObjectName("hint")
         hex_row.addWidget(hex_prefix)
         self.hex_edit = QLineEdit("FF0000")
-        self.hex_edit.setFixedWidth(66)
+        self.hex_edit.setFixedWidth(64)
         self.hex_edit.setToolTip("不含 # 的 6 位 HEX，可直接粘贴到 CSP 颜色设置 HEX 框（输入框同时兼容带/不带 #）")
         self.hex_edit.editingFinished.connect(self._hex_changed)
         hex_row.addWidget(self.hex_edit)
@@ -1510,6 +1714,16 @@ class ColorPickerDialog(QDialog):
         self.copy_button.setToolTip("复制 6 位纯 HEX（不含 #，可直接粘贴进 CSP 颜色设置）")
         self.copy_button.clicked.connect(self._copy_hex)
         hex_row.addWidget(self.copy_button)
+
+        self.screen_pick_button = QPushButton("吸色")
+        self.screen_pick_button.setToolTip(
+            "反向取色：点击后可在屏幕任意位置吸取颜色（右键可手动定位 CSP 前景色块用于全程同步）"
+        )
+        self.screen_pick_button.clicked.connect(self.start_screen_eyedropper)
+        self.screen_pick_button.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.screen_pick_button.customContextMenuRequested.connect(self._show_eyedropper_menu)
+        hex_row.addWidget(self.screen_pick_button)
+
         self.toggle_fields_button = QPushButton("数值")
         self.toggle_fields_button.setCheckable(True)
         self.toggle_fields_button.setToolTip("展开或收起 R/G/B/H/S/V 精确输入框")
@@ -1528,7 +1742,7 @@ class ColorPickerDialog(QDialog):
             self.palette_bar.load_from_list(saved_pal)
         self.palette_bar.colorSelected.connect(self._on_palette_color_selected)
         pal_row.addWidget(self.palette_bar, 1)
-        self.save_swatch_button = QPushButton("＋存色")
+        self.save_swatch_button = QPushButton("+ 存色")
         self.save_swatch_button.setToolTip("将当前颜色存入下方选中/空白的色板格（也可右键点击任意色格覆盖保存）")
         self.save_swatch_button.clicked.connect(lambda: self._save_current_to_palette(None))
         pal_row.addWidget(self.save_swatch_button)
@@ -1554,21 +1768,25 @@ class ColorPickerDialog(QDialog):
         self.toggle_fields_button.toggled.connect(self._toggle_numeric_fields)
         root.addWidget(self.grid_container)
 
-        # Row 3: CSP synchronization & window controls (compact, never truncated)
+        # Row 3: CSP synchronization & window controls
         controls = QHBoxLayout()
         controls.setSpacing(4)
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["自动同步 CSP", "自动同步 Photoshop", "手动同步", "仅复制"])
-        saved_mode = int(self.settings.value("picker/sync_mode", 0) or 0)
-        if 0 <= saved_mode < self.mode_combo.count():
-            self.mode_combo.setCurrentIndex(saved_mode)
-        self.mode_combo.currentIndexChanged.connect(
-            lambda idx: self.settings.setValue("picker/sync_mode", idx)
-        )
-        self.mode_combo.currentIndexChanged.connect(self._update_sync_target_ui)
+        self.mode_combo.addItems(list(self.SYNC_MODES))
+        self.mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.mode_combo.setMinimumContentsLength(6)
+        saved_mode_text = str(self.settings.value("picker/sync_mode_text", "")).strip()
+        if saved_mode_text in self.SYNC_MODES:
+            self.mode_combo.setCurrentIndex(self.SYNC_MODES.index(saved_mode_text))
+        else:
+            legacy_idx = int(self.settings.value("picker/sync_mode", 0) or 0)
+            legacy_map = {0: self.MODE_AUTO_CSP, 1: self.MODE_AUTO_PS, 2: self.MODE_MANUAL, 3: self.MODE_COPY_ONLY}
+            self.mode_combo.setCurrentIndex(legacy_map.get(legacy_idx, self.MODE_AUTO_CSP))
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         controls.addWidget(self.mode_combo, 1)
 
         self.sync_button = QPushButton("同步")
+        self.sync_button.setObjectName("accent")
         self.sync_button.setToolTip("立即将当前颜色传给选中的 CSP 或 Photoshop")
         self.sync_button.clicked.connect(lambda: self.sync_to_target(force=True))
         controls.addWidget(self.sync_button)
@@ -1606,16 +1824,58 @@ class ColorPickerDialog(QDialog):
 
         self._sync_from_hsv()
 
+    def _load_saved_csp_anchor(self) -> Optional[dict]:
+        raw = str(self.settings.value("picker/csp_fg_anchor", "")).strip()
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("corner") in ("tl", "tr", "bl", "br"):
+                return {"corner": data["corner"], "dx": int(data["dx"]), "dy": int(data["dy"])}
+        except Exception:
+            pass
+        return None
+
+    def _save_csp_anchor(self, anchor: Optional[dict]) -> None:
+        self._csp_anchor = anchor
+        self._anchor_miss_count = 0
+        self.settings.setValue(
+            "picker/csp_fg_anchor",
+            json.dumps(anchor, ensure_ascii=False) if anchor else "",
+        )
+
+    def _on_mode_changed(self, idx: int):
+        if 0 <= idx < len(self.SYNC_MODES):
+            self.settings.setValue("picker/sync_mode_text", self.SYNC_MODES[idx])
+        self._update_sync_target_ui(idx)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        theme.apply_dark_title_bar(self, caption=theme.SURFACE)
+        self._update_live_poll_timer()
+
+    def hideEvent(self, event):
+        self._csp_poll_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._sync_timer.stop()
+        self._csp_poll_timer.stop()
+        if self._eyedropper_overlay is not None:
+            self._eyedropper_overlay.close()
+            self._eyedropper_overlay = None
+        super().closeEvent(event)
+
     def _toggle_numeric_fields(self, checked: bool):
         self.grid_container.setVisible(checked)
         self.toggle_fields_button.setText("收起" if checked else "数值")
         delta = 64
         if checked:
-            self.setMinimumHeight(404)
+            self.setMinimumHeight(410)
             self.resize(self.width(), self.height() + delta)
         else:
-            self.setMinimumHeight(340)
-            self.resize(self.width(), max(340, self.height() - delta))
+            self.setMinimumHeight(346)
+            self.resize(self.width(), max(346, self.height() - delta))
 
     def _set_topmost(self, checked: bool):
         self.setWindowFlag(Qt.WindowStaysOnTopHint, checked)
@@ -1626,6 +1886,107 @@ class ColorPickerDialog(QDialog):
         QApplication.clipboard().setText(raw_hex)
         self.status_label.setText(f"已复制 {raw_hex}（可直接粘贴到 CSP）")
 
+    # Reverse screen eyedropper & manual CSP swatch anchor calibration ------------------------
+    def _show_eyedropper_menu(self, pos: QPoint):
+        menu = QMenu(self)
+        act_pick = menu.addAction("吸取屏幕任意颜色")
+        act_cal = menu.addAction("手动点击定位 CSP 前景色块（用于全程同步）")
+        act_reset = menu.addAction("重置已保存的 CSP 前景色块位置")
+        act_reset.setEnabled(self._csp_anchor is not None)
+        chosen = menu.exec(self.screen_pick_button.mapToGlobal(pos))
+        if chosen is act_pick:
+            self.start_screen_eyedropper()
+        elif chosen is act_cal:
+            self.start_csp_anchor_calibration()
+        elif chosen is act_reset:
+            self._save_csp_anchor(None)
+            self.status_label.setText("已清除 CSP 前景色块坐标，下次调色将自动重新定位")
+
+    def apply_picked_rgb(self, r: int, g: int, b: int, *, commit: bool = True) -> None:
+        """Apply an RGB8 color sampled from the screen to the active picker slot."""
+        r, g, b = max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b)))
+        self.hue, self.saturation, self.value = rgb8_to_vhsv(r, g, b, preferred_hue=self.hue)
+        self._sync_from_hsv()
+        # Preserve exact sampled RGB bytes on swatch and HEX box
+        self._updating = True
+        exact = QColor(r, g, b)
+        self._last_color = QColor(exact)
+        self.swatch.set_active_color(exact)
+        for key, val in zip("rgb", (r, g, b)):
+            self.fields[key].setValue(val)
+        self.hex_edit.setText(_format_csp_hex(exact))
+        self.hex_edit.setModified(False)
+        self._updating = False
+        if commit:
+            self.status_label.setText(f"已吸取屏幕颜色 #{_format_csp_hex(exact)}")
+            self._on_pick_committed()
+
+    def start_screen_eyedropper(self) -> None:
+        """Open the full-desktop magnifier eyedropper to sample any pixel on screen."""
+        if theme.is_offscreen():
+            return
+        if self._eyedropper_overlay is not None:
+            self._eyedropper_overlay.close()
+            self._eyedropper_overlay = None
+
+        saved_hsv = (self.hue, self.saturation, self.value)
+        saved_rgb = (self._last_color.red(), self._last_color.green(), self._last_color.blue())
+        overlay = ScreenEyedropperOverlay("左键吸取屏幕颜色 · 右键或 Esc 取消")
+        self._eyedropper_overlay = overlay
+
+        def on_hover(r: int, g: int, b: int):
+            self.apply_picked_rgb(r, g, b, commit=False)
+            self.status_label.setText(f"正在吸色：#{r:02X}{g:02X}{b:02X}（左键确认，Esc 取消）")
+
+        def on_picked(r: int, g: int, b: int, _px: int, _py: int):
+            self._eyedropper_overlay = None
+            self.apply_picked_rgb(r, g, b, commit=True)
+
+        def on_cancel():
+            self._eyedropper_overlay = None
+            self.hue, self.saturation, self.value = saved_hsv
+            self._sync_from_hsv()
+            self.apply_picked_rgb(*saved_rgb, commit=False)
+            self.status_label.setText("已取消屏幕吸色")
+
+        overlay.colorHovered.connect(on_hover)
+        overlay.colorPicked.connect(on_picked)
+        overlay.cancelled.connect(on_cancel)
+        overlay.show()
+        overlay.raise_()
+        overlay.activateWindow()
+
+    def start_csp_anchor_calibration(self) -> None:
+        """Let the user click CSP's foreground color box once to lock bidirectional sync."""
+        if theme.is_offscreen():
+            return
+        csp_hwnd = find_csp_window(exclude_hwnd=int(self.winId()) if self.isVisible() else 0)
+        csp_rect = get_window_rect(csp_hwnd) if csp_hwnd else None
+        if not csp_hwnd or csp_rect is None:
+            self.status_label.setText("未检测到运行中的 CSP 窗口，请先打开并显示 CSP")
+            return
+        overlay = ScreenEyedropperOverlay("请点击 CSP 界面上的「前景色块」完成定位 · Esc 取消")
+        self._eyedropper_overlay = overlay
+
+        def on_picked(r: int, g: int, b: int, px: int, py: int):
+            self._eyedropper_overlay = None
+            rect_now = get_window_rect(csp_hwnd) or csp_rect
+            anchor = make_anchor_from_point(rect_now, px, py)
+            self._save_csp_anchor(anchor)
+            self._apply_observed_csp_rgb(r, g, b)
+            self.status_label.setText(f"已定位 CSP 前景色块并同步 #{r:02X}{g:02X}{b:02X}")
+
+        def on_cancel():
+            self._eyedropper_overlay = None
+            self.status_label.setText("已取消 CSP 前景色块定位")
+
+        overlay.colorPicked.connect(on_picked)
+        overlay.cancelled.connect(on_cancel)
+        overlay.show()
+        overlay.raise_()
+        overlay.activateWindow()
+
+    # Palette & slots -------------------------------------------------------------------------
     def _save_current_to_palette(self, index: Optional[int] = None):
         slot = self.palette_bar.save_to_slot((self.hue, self.saturation, self.value), index)
         self.settings.setValue("picker/palette_slots", self.palette_bar.to_list())
@@ -1667,10 +2028,22 @@ class ColorPickerDialog(QDialog):
         self.shortcut_button.setText(f"键:{format_shortcut(self.csp_shortcut)}")
         self.status_label.setText(f"CSP 屏幕取色键已更新为：{format_shortcut(self.csp_shortcut)}")
 
+    def _update_live_poll_timer(self):
+        should_poll = (
+            self.mode_combo.currentIndex() == self.MODE_LIVE_CSP
+            and self.isVisible()
+            and not theme.is_offscreen()
+        )
+        if should_poll:
+            if not self._csp_poll_timer.isActive():
+                self._csp_candidate_rgb = None
+                self._prev_csp_frame = None
+                self._csp_poll_timer.start()
+        else:
+            self._csp_poll_timer.stop()
+
     def _update_sync_target_ui(self, index: int):
-        if not hasattr(self, "shortcut_button"):
-            return
-        photoshop = index == 1
+        photoshop = index == self.MODE_AUTO_PS
         self.shortcut_button.setEnabled(not photoshop)
         self.shortcut_button.setText("PS:I" if photoshop else f"键:{format_shortcut(self.csp_shortcut)}")
         self.shortcut_button.setToolTip(
@@ -1678,62 +2051,199 @@ class ColorPickerDialog(QDialog):
             if photoshop else
             "CSP「编辑 → 获得屏幕颜色」快捷键（已自动从 CSP 配置读取，点击可手动修改）"
         )
-        if hasattr(self, "status_label"):
+        self._update_live_poll_timer()
+        if photoshop:
+            self.status_label.setText("Photoshop I 工具取色（同步时会短暂冻结指针）")
+        elif index == self.MODE_LIVE_CSP:
+            cal = "已定位前景色块" if self._csp_anchor else "首次调色自动定位 CSP 前景色块（也可右键「吸色」手动定位）"
+            self.status_label.setText(f"全程双向同步 CSP（{cal}）")
+        else:
             self.status_label.setText(
-                "Photoshop I 工具取色（同步时会短暂冻结指针）"
-                if photoshop else
                 f"CSP 屏幕取色键：{format_shortcut(self.csp_shortcut)}（同步时会短暂冻结指针）"
             )
 
+    # Outgoing sync (coalesced timer + re-entrancy guard) ------------------------------------
     def _on_pick_committed(self):
+        if self._syncing:
+            return
         raw_hex = self.hex_edit.text().strip().lstrip("#").upper()
         QApplication.clipboard().setText(raw_hex)
-        if self.mode_combo.currentIndex() in (0, 1):
-            QTimer.singleShot(15, lambda: self.sync_to_target(force=False))
+        if self.mode_combo.currentIndex() in (self.MODE_AUTO_CSP, self.MODE_LIVE_CSP, self.MODE_AUTO_PS):
+            self._sync_timer.start(30)
+
+    def _run_auto_sync(self):
+        if self._syncing:
+            return
+        cur = self.swatch.current
+        key = (self.mode_combo.currentIndex(), (cur.red(), cur.green(), cur.blue()))
+        if self._last_auto_synced == key and (time.monotonic() - self._last_auto_sync_ts) < 0.70:
+            return
+        self.sync_to_target(force=False)
 
     def _freeze_seconds(self) -> float:
         return (0.0, 0.3, 0.6, 1.0, 2.0)[self.freeze_combo.currentIndex()]
 
     def sync_to_target(self, force: bool = False) -> bool:
+        if self._syncing:
+            return False
+        self._sync_timer.stop()
         raw_hex = self.hex_edit.text().strip().lstrip("#").upper()
         QApplication.clipboard().setText(raw_hex)
-        if not force and self.mode_combo.currentIndex() == 3:
-            self.status_label.setText(f"已复制 {raw_hex}")
+        mode_idx = self.mode_combo.currentIndex()
+        if not force and mode_idx in (self.MODE_MANUAL, self.MODE_COPY_ONLY):
+            if mode_idx == self.MODE_COPY_ONLY:
+                self.status_label.setText(f"已复制 {raw_hex}")
             return False
         if not self.isVisible():
             return False
-        self.swatch.repaint()
-        QApplication.processEvents()
-        # Convert the active swatch's client-area center into physical Win32
-        # screen coordinates so HiDPI scaling (125%, 150%, etc.) clicks the
-        # exact center of the solid color block instead of the background.
-        local_pt = self.swatch.mapTo(self, self.swatch.slot_rect(self.swatch.active_slot).center())
-        phys_x, phys_y = client_to_physical_screen(
-            int(self.winId()),
-            local_pt.x(),
-            local_pt.y(),
-            self.devicePixelRatioF(),
-        )
+
         cur = self.swatch.current
-        kwargs = dict(exclude_hwnd=int(self.winId()) if self.isVisible() else 0,
-                      expected_rgb=(cur.red(), cur.green(), cur.blue()),
-                      freeze_seconds=self._freeze_seconds())
-        if self.mode_combo.currentIndex() == 1:
-            ok, msg = sync_color_to_photoshop(phys_x, phys_y, **kwargs)
-        else:
-            ok, msg = sync_color_to_csp(phys_x, phys_y, shortcut=self.csp_shortcut, **kwargs)
-        self.status_label.setText(msg)
-        return ok
+        cur_rgb = (cur.red(), cur.green(), cur.blue())
+        if not force:
+            key = (mode_idx, cur_rgb)
+            if self._last_auto_synced == key and (time.monotonic() - self._last_auto_sync_ts) < 0.70:
+                return False
+
+        self._syncing = True
+        self._poll_pause_until = time.monotonic() + 0.50
+        try:
+            self.hex_edit.setModified(False)
+            self.swatch.repaint()
+            local_pt = self.swatch.mapTo(self, self.swatch.slot_rect(self.swatch.active_slot).center())
+            phys_x, phys_y = client_to_physical_screen(
+                int(self.winId()),
+                local_pt.x(),
+                local_pt.y(),
+                self.devicePixelRatioF(),
+            )
+            kwargs = dict(
+                exclude_hwnd=int(self.winId()),
+                expected_rgb=cur_rgb,
+                freeze_seconds=self._freeze_seconds(),
+            )
+            if mode_idx == self.MODE_AUTO_PS:
+                ok, msg = sync_color_to_photoshop(phys_x, phys_y, **kwargs)
+            else:
+                anchor_box: Optional[dict] = {} if mode_idx == self.MODE_LIVE_CSP else None
+                ok, msg = sync_color_to_csp(
+                    phys_x, phys_y, shortcut=self.csp_shortcut, capture_anchor_out=anchor_box, **kwargs
+                )
+                if anchor_box and "anchor" in anchor_box:
+                    self._save_csp_anchor(anchor_box["anchor"])
+            now_done = time.monotonic()
+            self._poll_pause_until = now_done + 0.45
+            if ok:
+                self._last_auto_synced = (mode_idx, cur_rgb)
+                self._last_auto_sync_ts = now_done
+                self._csp_candidate_rgb = None
+            self.status_label.setText(msg)
+            return ok
+        finally:
+            self._syncing = False
 
     def sync_to_csp(self, force: bool = False) -> bool:
         """Compatibility wrapper for callers that explicitly target CSP."""
         current = self.mode_combo.currentIndex()
-        self.mode_combo.setCurrentIndex(0)
+        self.mode_combo.setCurrentIndex(self.MODE_AUTO_CSP)
         try:
             return self.sync_to_target(force=force)
         finally:
             self.mode_combo.setCurrentIndex(current)
 
+    # Incoming sync: CSP -> Picker ("全程同步 CSP") -------------------------------------------
+    def _apply_observed_csp_rgb(self, r: int, g: int, b: int) -> None:
+        """Silently mirror CSP's foreground color into the picker without echoing back to CSP."""
+        r, g, b = max(0, min(255, int(r))), max(0, min(255, int(g))), max(0, min(255, int(b)))
+        self.hue, self.saturation, self.value = rgb8_to_vhsv(r, g, b, preferred_hue=self.hue)
+        self._sync_from_hsv()
+        self._updating = True
+        exact = QColor(r, g, b)
+        self._last_color = QColor(exact)
+        self.swatch.set_active_color(exact)
+        for key, val in zip("rgb", (r, g, b)):
+            self.fields[key].setValue(val)
+        hex_str = _format_csp_hex(exact)
+        self.hex_edit.setText(hex_str)
+        self.hex_edit.setModified(False)
+        self._updating = False
+
+        now = time.monotonic()
+        self._last_auto_synced = (self.mode_combo.currentIndex(), (r, g, b))
+        self._last_auto_sync_ts = now
+        self._csp_candidate_rgb = None
+        QApplication.clipboard().setText(hex_str)
+        self.status_label.setText(f"已从 CSP 同步 #{hex_str}")
+
+    def _poll_csp_foreground_color(self) -> None:
+        if (
+            self._syncing
+            or self.ring._dragging
+            or self.square._dragging
+            or self._eyedropper_overlay is not None
+            or self.mode_combo.currentIndex() != self.MODE_LIVE_CSP
+        ):
+            return
+        now = time.monotonic()
+        if now < self._poll_pause_until or is_mouse_button_down():
+            return
+
+        excl_hwnd = int(self.winId()) if self.isVisible() else 0
+        csp_hwnd = find_csp_window(exclude_hwnd=excl_hwnd)
+        if not csp_hwnd:
+            return
+        csp_rect = get_window_rect(csp_hwnd)
+        if csp_rect is None:
+            return
+
+        cur = self.swatch.current
+        cur_rgb = (cur.red(), cur.green(), cur.blue())
+
+        # Path 1: Fast 7x7 uniform patch check at calibrated CSP foreground swatch anchor
+        if self._csp_anchor is not None:
+            pt = resolve_anchor_point(csp_rect, self._csp_anchor)
+            if pt is not None and is_point_on_window(csp_hwnd, pt[0], pt[1]):
+                rgb = read_uniform_patch_rgb(pt[0], pt[1], radius=3, max_spread=3)
+                if rgb is not None:
+                    self._anchor_miss_count = 0
+                    if max(abs(a - b) for a, b in zip(rgb, cur_rgb)) <= 3:
+                        self._csp_candidate_rgb = None
+                        return
+                    if (
+                        self._csp_candidate_rgb is not None
+                        and max(abs(a - b) for a, b in zip(rgb, self._csp_candidate_rgb)) <= 2
+                    ):
+                        self._apply_observed_csp_rgb(*rgb)
+                    else:
+                        self._csp_candidate_rgb = rgb
+                    return
+                if is_foreground_window(csp_hwnd):
+                    self._anchor_miss_count += 1
+                    if self._anchor_miss_count >= 8:
+                        # Toolbar moved/resized: fall back to passive re-calibration
+                        self._csp_anchor = None
+                        self._anchor_miss_count = 0
+            return
+
+        # Path 2: Uncalibrated passive discovery when user changes color in CSP first
+        if not is_foreground_window(csp_hwnd) or (now - self._last_passive_scan_ts) < 0.55:
+            return
+        self._last_passive_scan_ts = now
+        l0, t0, r0, b0 = csp_rect
+        curr_frame = capture_screen_rect_rgb(l0, t0, r0 - l0, b0 - t0)
+        if curr_frame is None:
+            return
+        if self._prev_csp_frame is not None and self._prev_csp_frame.shape == curr_frame.shape:
+            picker_rect = get_window_rect(excl_hwnd) if excl_hwnd else None
+            excl = (picker_rect,) if picker_rect else ()
+            found = locate_csp_swatch_passive_change(self._prev_csp_frame, curr_frame, csp_rect, excl)
+            if found is not None:
+                anchor, new_rgb = found
+                self._save_csp_anchor(anchor)
+                if max(abs(a - b) for a, b in zip(new_rgb, cur_rgb)) > 3:
+                    self._apply_observed_csp_rgb(*new_rgb)
+        self._prev_csp_frame = curr_frame
+
+    # Local HSV / numeric / HEX sync ----------------------------------------------------------
     def _hue_changed(self, hue):
         self.hue = hue
         self._sync_from_hsv()
@@ -1759,7 +2269,10 @@ class ColorPickerDialog(QDialog):
         self.fields["s"].setValue(round(self.saturation * 100))
         self.fields["v"].setValue(round(self.value * 100))
         self.hex_edit.setText(_format_csp_hex(color))
-        self.hsv_summary.setText(f"H {round(self.hue) % 360:03d}   S {round(self.saturation * 100):03d}   V {round(self.value * 100):03d}")
+        self.hex_edit.setModified(False)
+        self.hsv_summary.setText(
+            f"H {round(self.hue) % 360:03d}   S {round(self.saturation * 100):03d}   V {round(self.value * 100):03d}"
+        )
         self.square.set_hue(self.hue)
         self.square.saturation, self.square.value = self.saturation, self.value
         self.square.update()
@@ -1773,12 +2286,12 @@ class ColorPickerDialog(QDialog):
         dialog.setWindowFlag(Qt.Tool, True)
         dialog.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         self._input_dialog = dialog
+        dialog.winId()
+        theme.apply_dark_title_bar(dialog, caption=theme.SURFACE)
 
         def finished(result):
             if result == QDialog.Accepted:
-                self.hue, self.saturation, self.value = rgb8_to_vhsv(*dialog.rgb(), preferred_hue=self.hue)
-                self._sync_from_hsv()
-                self._on_pick_committed()
+                self.apply_picked_rgb(*dialog.rgb(), commit=True)
             if self._input_dialog is dialog:
                 self._input_dialog = None
             dialog.deleteLater()
@@ -1787,7 +2300,7 @@ class ColorPickerDialog(QDialog):
         dialog.open()
 
     def _field_changed(self, key):
-        if self._updating:
+        if self._updating or self._syncing:
             return
         text = self.fields[key].lineEdit().text().strip()
         try:
@@ -1807,10 +2320,9 @@ class ColorPickerDialog(QDialog):
         self._field_commit_scheduled = False
         if not self._pending_fields:
             return
-        # Moving from R to G to B fires editingFinished on each previous
-        # spinbox.  Wait until the whole numeric group has lost focus so that
-        # intermediate values cannot rewrite the next field while it is being
-        # entered.
+        if self._syncing:
+            self._pending_fields.clear()
+            return
         if any(spin.lineEdit().hasFocus() for spin in self.fields.values()):
             QTimer.singleShot(40, self._commit_pending_fields)
             return
@@ -1827,28 +2339,29 @@ class ColorPickerDialog(QDialog):
             self.value = pending.get("v", int(self.fields["v"].lineEdit().text() or 0)) / 100
         self._sync_from_hsv()
         if committed_rgb is not None:
-            # Preserve the exact integers the user entered.
             self._updating = True
             for key, value in zip("rgb", committed_rgb):
                 self.fields[key].setValue(value)
             color = QColor(*committed_rgb)
+            self._last_color = QColor(color)
             self.hex_edit.setText(_format_csp_hex(color))
+            self.hex_edit.setModified(False)
             self.swatch.set_active_color(color)
             self._updating = False
         self._on_pick_committed()
 
     def _hex_changed(self):
-        if self._updating:
+        if self._updating or self._syncing:
             return
         color = _parse_hex_color(self.hex_edit.text())
         if not color.isValid():
             self._sync_from_hsv()
             return
-        self.hue, self.saturation, self.value = rgb8_to_vhsv(
-            color.red(), color.green(), color.blue(), preferred_hue=self.hue
-        )
-        self._sync_from_hsv()
-        self._on_pick_committed()
+        prev_rgb = (self._last_color.red(), self._last_color.green(), self._last_color.blue())
+        new_rgb = (color.red(), color.green(), color.blue())
+        if new_rgb == prev_rgb and not self.hex_edit.isModified():
+            return
+        self.apply_picked_rgb(*new_rgb, commit=True)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1860,17 +2373,180 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"Brush Bridge 笔刷格式转换 {__version__}")
         self.resize(1200, 760)
         self.setAcceptDrops(True)
+        self.setMouseTracking(True)
         self.detected: list[DetectedApp] = []
+        self._dark_titlebar = False
+
         self.tabs = QTabWidget()
+        self.tabs.setTabBar(theme.AnimatedTabBar(self.tabs))
+        self.tabs.setDocumentMode(True)
+
+        # Constructivist poster masthead placed inline on top-left of the tab bar
+        masthead = QWidget()
+        mh = QHBoxLayout(masthead)
+        mh.setContentsMargins(0, 0, 22, 4)
+        mh.setSpacing(10)
+        mh.addWidget(PosterEmblem(masthead))
+        title_box = QVBoxLayout()
+        title_box.setContentsMargins(0, 0, 0, 0)
+        title_box.setSpacing(0)
+        brand = QLabel("BRUSH BRIDGE")
+        brand.setObjectName("mastheadTitle")
+        meta = QLabel(f"CROSS-FORMAT ENGINE // {__version__}")
+        meta.setObjectName("mastheadMeta")
+        title_box.addWidget(brand)
+        title_box.addWidget(meta)
+        mh.addLayout(title_box)
+        self.tabs.setCornerWidget(masthead, Qt.TopLeftCorner)
+
         self.transfer = TransferPage(self)
         self.diag = DiagnosePage(self)
-        self.tabs.addTab(self.transfer, "🖌 笔刷转换")
-        self.tabs.addTab(self.diag, "🔧 修复导入问题")
         self.tools = UtilityPage(self)
-        self.tabs.addTab(self.tools, "🧰 便捷工具")
-        self.setCentralWidget(self.tabs)
+        self.tabs.addTab(self.transfer, "01  笔刷转换")
+        self.tabs.addTab(self.diag, "02  修复导入问题")
+        self.tabs.addTab(self.tools, "03  便捷工具")
+
+        # Synchronized smooth page + frosted glass crossfade (no screenshot flash)
+        self._glass_fade = 1.0
+        self._fading_page: Optional[QWidget] = None
+        self._tab_anim = QVariantAnimation(self)
+        self._tab_anim.setDuration(200)
+        self._tab_anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._tab_anim.valueChanged.connect(self._on_tab_fade_tick)
+        self._tab_anim.finished.connect(self._on_tab_fade_done)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+
+        # Quiet #0D0D18 interactive dark-blue starfield + restrained particle system
+        self._starfield = theme.Starfield()
+        self._last_star_tick = time.monotonic()
+        self._star_timer = QTimer(self)
+        self._star_timer.setInterval(33)
+        self._star_timer.timeout.connect(self._on_star_tick)
+        app = QApplication.instance()
+        if app is not None and not theme.is_offscreen():
+            app.installEventFilter(self)
+
+        central = QWidget()
+        central.setObjectName("central")
+        cl = QVBoxLayout(central)
+        cl.setContentsMargins(16, 12, 16, 8)
+        cl.addWidget(self.tabs)
+        self.setCentralWidget(central)
         self.transfer.set_detected([])
-        self.statusBar().showMessage("请选择笔刷文件，然后选择目标格式导出　　作者：askir · 本软件完全免费")
+        self.statusBar().showMessage(f"就绪 · 拖入笔刷文件即可开始转换 | 作者：askir · 免费开源 | v{__version__}")
+
+    def _on_tab_changed(self, _index: int):
+        if theme.is_offscreen() or not self.isVisible():
+            return
+        self._on_tab_fade_done()
+        page = self.tabs.currentWidget()
+        if page is None:
+            return
+        self._fading_page = page
+        self._glass_fade = 0.16
+        self._tab_anim.stop()
+        self._tab_anim.setStartValue(0.16)
+        self._tab_anim.setEndValue(1.0)
+        theme.fade_in_widget(page, duration_ms=195, start_opacity=0.06)
+        self._tab_anim.start()
+
+    def _on_tab_fade_tick(self, value):
+        self._glass_fade = float(value)
+        self.update()
+
+    def _on_tab_fade_done(self):
+        self._glass_fade = 1.0
+        if self._fading_page is not None and self._fading_page.graphicsEffect() is not None:
+            self._fading_page.setGraphicsEffect(None)
+        self._fading_page = None
+        self.update()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        etype = event.type()
+        if etype in (QEvent.MouseMove, QEvent.MouseButtonPress) and self.isVisible() and not self.isMinimized():
+            if isinstance(watched, QWidget) and watched.window() is self:
+                gp = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else QCursor.pos()
+                local = QPointF(self.mapFromGlobal(gp))
+                if QRectF(self.rect()).contains(local):
+                    burst = etype == QEvent.MouseButtonPress and event.button() == Qt.LeftButton
+                    self._starfield.set_pointer(local, self.size(), burst=burst)
+                    self._wake_star_timer()
+        elif etype == QEvent.Leave and watched is self:
+            self._starfield.clear_pointer()
+        return super().eventFilter(watched, event)
+
+    def _wake_star_timer(self):
+        if theme.is_offscreen() or not self.isVisible():
+            return
+        if self._star_timer.interval() != 33:
+            self._star_timer.setInterval(33)
+        if not self._star_timer.isActive():
+            self._last_star_tick = time.monotonic()
+            self._star_timer.start()
+
+    def _on_star_tick(self):
+        if theme.is_offscreen() or not self.isVisible() or self.isMinimized():
+            self._star_timer.stop()
+            return
+        now = time.monotonic()
+        dt = now - self._last_star_tick
+        self._last_star_tick = now
+        if self.transfer.thumb_loader.busy():
+            return
+        active = self._starfield.step(dt, self.size())
+        self.update()
+        if not active:
+            if not self.isActiveWindow():
+                self._star_timer.stop()
+            elif self._star_timer.interval() != 120:
+                self._star_timer.setInterval(120)
+
+    def resizeEvent(self, e):
+        self._starfield.invalidate()
+        super().resizeEvent(e)
+
+    def _visible_glass_panels(self) -> list[tuple[QWidget, Optional[str]]]:
+        page = self.tabs.currentWidget()
+        items: list[tuple[QWidget, Optional[str]]] = []
+        if page is self.transfer:
+            for w, edge in (
+                (self.transfer.sources, None),
+                (self.transfer.group, None),
+                (self.transfer.grid, None),
+                (self.transfer.action_bar, "left"),
+            ):
+                if w.isVisible():
+                    items.append((w, edge))
+        elif page is self.diag:
+            for w, edge in ((self.diag.zone, "top"), (self.diag.report, None)):
+                if w.isVisible():
+                    items.append((w, edge))
+        elif page is self.tools:
+            cards = self.tools._glass_cards
+            for idx, w in enumerate(cards):
+                if w.isVisible():
+                    items.append((w, "left" if idx == 1 else None))
+        return items
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        dpr = self.devicePixelRatioF()
+        self._starfield.paint(p, self.size(), dpr)
+        blurred = self._starfield.blurred_pixmap(self.size(), dpr)
+        ptr = self._starfield.pointer
+        fade = self._glass_fade
+        for w, edge in self._visible_glass_panels():
+            tl = w.mapTo(self, QPoint(0, 0))
+            rect = QRectF(QPointF(tl), QSizeF(w.size()))
+            theme.paint_frosted_glass(p, rect, blurred, ptr, radius=2.0, opacity=fade, accent_edge=edge)
+        p.end()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self._dark_titlebar:
+            self._dark_titlebar = theme.apply_dark_title_bar(self) or True
+        if not theme.is_offscreen():
+            self._wake_star_timer()
 
     def busy(self, text: str):
         self.statusBar().showMessage(text)
@@ -1882,10 +2558,16 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
 
     def closeEvent(self, e):
+        self._star_timer.stop()
+        self._tab_anim.stop()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         self.transfer.cancel_event.set()
-        self.transfer.thumb_loader.shutdown()  # don't make the app wait for queued thumbnails
-        if getattr(self.tools, "_picker_dialog", None) is not None:
-            self.tools._picker_dialog.close()
+        self.transfer.thumb_loader.shutdown()
+        picker = getattr(self.tools, "_picker_dialog", None)
+        if picker is not None:
+            picker.close()
         super().closeEvent(e)
 
     def dragEnterEvent(self, e):
@@ -1911,8 +2593,6 @@ def _setup_logging():
         logging.basicConfig(filename=base / "brush-bridge.log", level=logging.INFO, encoding="utf-8",
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     except PermissionError:
-        # A previous GUI instance can still hold the shared log on Windows.
-        # Logging must never prevent opening a brush file or running smoke mode.
         logging.basicConfig(level=logging.INFO,
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -1923,54 +2603,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     # GIL switch interval keeps painting/scrolling responsive while they work (default is 5 ms).
     sys.setswitchinterval(0.0005)
     argv = sys.argv if argv is None else argv
-    smoke_dir = smoke_input = None
-    if "--smoke-test" in argv:
-        pos = argv.index("--smoke-test")
-        smoke_dir = Path(argv[pos + 1]).resolve()
-        smoke_input = Path(argv[pos + 2]).resolve() if len(argv) > pos + 2 else None
-        argv = argv[:pos]
     app = QApplication(argv)
     app.setApplicationName("Brush Bridge")
-    if smoke_dir and not QFontDatabase.families():
-        # The offscreen Qt backend does not discover Windows system fonts.
-        font_file = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/msyh.ttc"
-        if font_file.is_file():
-            QFontDatabase.addApplicationFont(str(font_file))
     f = QFont("Microsoft YaHei UI")
     f.setPointSize(10)
     app.setFont(f)
-    app.setStyleSheet(STYLE)
+    theme.apply_app_theme(app)
     icon = Path(__file__).with_name("icon.png")
     if icon.exists():
         app.setWindowIcon(QIcon(str(icon)))
     load_plugins()
     w = MainWindow()
     w.show()
-    if smoke_dir:
-        smoke_dir.mkdir(parents=True, exist_ok=True)
-        attempts = [0]
-        def smoke_finish():
-            attempts[0] += 1
-            ready = not smoke_input or w.transfer.proxy.rowCount() > 0
-            if not ready and attempts[0] < 100:
-                QTimer.singleShot(100, smoke_finish)
-                return
-            evidence = {"window_visible": w.isVisible(), "brush_count": w.transfer.proxy.rowCount(),
-                        "version": __version__, "input_loaded": ready}
-            if ready and smoke_input:
-                t = w.transfer
-                t._check_all(True)
-                brushes, errors = convert.load_brushes(t.checked_refs())
-                from ..core.plugin import codec
-                ok, message, files, _ = t._export(codec("brushpkg"), brushes, smoke_dir / "gui-roundtrip.brushpkg")
-                evidence.update(export_ok=ok, errors=errors, message=message, files=[str(p) for p in files])
-            w.grab().save(str(smoke_dir / "window.png"))
-            (smoke_dir / "gui-smoke.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
-            w.close()
-            app.exit(0 if ready and evidence.get("export_ok", True) else 1)
-        if smoke_input:
-            QTimer.singleShot(100, lambda: w.transfer.add_files([smoke_input]))
-        QTimer.singleShot(500, smoke_finish)
     files = [Path(a) for a in argv[1:] if Path(a).exists()]
     if files:
         QTimer.singleShot(300, lambda: w.transfer.add_files(files))

@@ -9,7 +9,7 @@ from typing import Optional
 
 from .model import Brush, BrushRef
 from .plugin import AppAdapter, AppInstall, FileInfo, InstallResult, apps, codec, codecs, sniff
-from .system import export_dir, safe_filename
+from .system import export_dir, safe_filename, safe_output_path
 
 log = logging.getLogger(__name__)
 
@@ -144,7 +144,7 @@ def app_export_codec(adapter: AppAdapter):
 def export(brushes: list[Brush], codec_id: str, out_path: Path, **options) -> list[Path]:
     from .storage import prepare_export
     c = codec(codec_id)
-    out_path = Path(out_path)
+    out_path = safe_output_path(Path(out_path), known_suffixes=c.extensions)
     if not out_path.suffix and c.extensions:
         out_path = out_path.with_suffix(c.extensions[0])
     import copy

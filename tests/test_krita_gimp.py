@@ -543,3 +543,62 @@ def test_gimp_detect_210_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(ga, "IS_WINDOWS", True)
     inst = app("gimp").detect()[0]
     assert inst.data_dir == tmp_path / "Roaming" / "GIMP" / "2.10" / "brushes"
+
+
+def test_procreate_wet_mix_and_sparse_moving_grain_to_krita(tmp_path):
+    from brush_bridge.formats import procreate as pr
+
+    # 1) Procreate renderingRecursiveMixing=True with all wet sliders at 0
+    #    must stay a dry pixel brush (not a 0-smudge / 0-color colorsmudge).
+    p_dry = pr.template_params("DryRecursive")
+    p_dry.update(renderingRecursiveMixing=True, dynamicsMix=0.0, dynamicsLoad=0.0,
+                 dynamicsWetAccumulation=0.0, dynamicsMixSoftening=0.0)
+    b_dry = pr.params_to_brush(p_dry, shape=None, grain=None, thumb=None)
+    assert not b_dry.wet.enabled
+    _, kparams_dry, _, _ = kr.brush_to_preset(b_dry, "t_", set())
+    assert kparams_dry["paintop"] == "paintbrush"
+
+    # 2) Procreate Dilution=0 with Pull/Grade > 0 and dynamicsLoad=0/0.01 must
+    #    still deposit full foreground color in Krita (ColorRate=1, new engine).
+    p_wet_undiluted = pr.template_params("UndilutedWet")
+    p_wet_undiluted.update(renderingRecursiveMixing=True, dynamicsMix=0.0, dynamicsLoad=0.01,
+                           dynamicsWetAccumulation=0.1, dynamicsMixSoftening=0.8)
+    b_wet = pr.params_to_brush(p_wet_undiluted, shape=None, grain=None, thumb=None)
+    assert b_wet.wet.enabled and b_wet.wet.load == pytest.approx(1.0)
+    _, kparams_wet, _, _ = kr.brush_to_preset(b_wet, "t_", set())
+    assert kparams_wet["paintop"] == "colorsmudge"
+    assert kparams_wet["PressureColorRate"] == "true" and kparams_wet["ColorRateValue"] == "1"
+    assert kparams_wet["SmudgeRateUseNewEngine"] == "true"
+    assert kparams_wet["SmudgeRateSmearAlpha"] == "true"
+    assert kparams_wet["SmudgeRadiusVersion"] == "2"
+    assert "PaintOpAction" not in kparams_wet
+
+    # 3) Procreate Dilution=1.0 with Charge=0% ("Disabled") still keeps paintable
+    #    ColorRate > 0 in Krita so the brush works immediately without toggling Smudge Length.
+    p_smudge = pr.template_params("DilutedChargeDisabled")
+    p_smudge.update(renderingRecursiveMixing=True, dynamicsMix=1.0, dynamicsLoad=0.0,
+                    dynamicsWetAccumulation=0.5, dynamicsMixSoftening=0.0)
+    b_smudge = pr.params_to_brush(p_smudge, shape=None, grain=None, thumb=None)
+    assert b_smudge.wet.enabled and b_smudge.wet.load >= 0.25
+    _, kparams_smudge, _, _ = kr.brush_to_preset(b_smudge, "t_", set())
+    assert kparams_smudge["paintop"] == "colorsmudge"
+    assert kparams_smudge["PressureColorRate"] == "true"
+    assert float(kparams_smudge["ColorRateValue"]) >= 0.25
+
+    # 4) Sparse dark Procreate Moving Grain (per_tip=True, >80% black) must map
+    #    to Krita's MaskingBrush instead of static canvas-locked Texture/Pattern.
+    sparse_grain = Image.new("L", (128, 128), 0)
+    for x in range(40, 88):
+        sparse_grain.putpixel((x, 64), 255)
+    p_grain = pr.template_params("SparseMovingGrain")
+    p_grain.update(renderingRecursiveMixing=True, dynamicsMix=0.0, dynamicsLoad=0.0,
+                   dynamicsWetAccumulation=0.0, dynamicsMixSoftening=0.0,
+                   textureApplication=0, textureMovement=0.25, textureScale=1.2)
+    b_grain = pr.params_to_brush(p_grain, shape=None, grain=sparse_grain, thumb=None)
+    assert b_grain.texture is not None and b_grain.texture.per_tip is True
+    _, kparams_grain, _, _ = kr.brush_to_preset(b_grain, "t_", set())
+    assert kparams_grain["paintop"] == "paintbrush"
+    assert kparams_grain["Texture/Pattern/Enabled"] == "false"
+    assert kparams_grain["MaskingBrush/Enabled"] == "true"
+    assert any("动态/滚动稀疏纹理" in n for n in b_grain.notes)
+

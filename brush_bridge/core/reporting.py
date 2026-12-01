@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .model import Brush
 from .storage import prepare_export, seal_source
+from .system import safe_filename, safe_output_path
 
 TARGETS = {"photoshop": "abr", "csp": "csp", "udongman": "csp", "procreate": "procreate", "sai2": "sai2", "huashijie": "huashijie"}
 
@@ -153,7 +154,7 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
     from .plugin import codec
     cid = TARGETS.get(target, target)
     c = codec(cid)
-    out_path = Path(out_path)
+    out_path = safe_output_path(Path(out_path), known_suffixes=c.extensions)
     if not out_path.suffix and cid != "sai2":
         out_path = out_path.with_suffix(c.extensions[0])
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -219,7 +220,12 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
                 # Finish all validation before moving anything into the result directory.
                 for child in list(final_dir.iterdir()):
                     dst = _unique(out_path.parent / child.name)
-                    relative_files = [p.relative_to(child) for p in files if child.is_dir() and p.is_relative_to(child)]
+                    child_resolved = child.resolve()
+                    relative_files = [
+                        p.resolve().relative_to(child_resolved)
+                        for p in files
+                        if child.is_dir() and p.resolve().is_relative_to(child_resolved)
+                    ]
                     os.replace(child, dst)
                     result.files.extend([dst / p for p in relative_files] if dst.is_dir() else [dst])
                 for row, b in zip([e for e in result.entries if e["status"] == "success"], successful):
@@ -239,7 +245,9 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
             result.entries.append({"name": "读取失败", "status": "failed", "file_validation": "not_run",
                                    "app_import": "not_verified", "stroke_fidelity": "not_verified",
                                    "warnings": [], "losses": [], "error": error, "files": []})
-        report_path = _unique(out_path.parent / (out_path.stem + ".report.json"))
+        known_exts = {e.lower() for e in c.extensions}
+        report_stem = out_path.stem if out_path.suffix.lower() in known_exts else out_path.name
+        report_path = _unique(out_path.parent / (safe_filename(report_stem) + ".report.json"))
         temp_report = stage / "report.json"
         temp_report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temp_report, report_path)

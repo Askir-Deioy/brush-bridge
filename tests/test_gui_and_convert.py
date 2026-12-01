@@ -98,17 +98,18 @@ def test_vhsv_picker_nested_layout_and_numeric_commit(qapp, tmp_path):
 
     d = ColorPickerDialog()
     # Set manual mode during unit tests so offscreen tests don't send Win32 input.
-    d.mode_combo.setCurrentIndex(2)
+    d.mode_combo.setCurrentIndex(ColorPickerDialog.MODE_MANUAL)
     d.show()
     qapp.processEvents()
     assert [d.mode_combo.itemText(i) for i in range(d.mode_combo.count())] == [
-        "自动同步 CSP", "自动同步 Photoshop", "手动同步", "仅复制"
+        "自动同步 CSP", "全程同步 CSP", "自动同步 Photoshop", "手动同步", "仅复制"
     ]
+    assert d.screen_pick_button.text() == "吸色"
     d.freeze_combo.setCurrentIndex(2)
     assert d.freeze_combo.currentText() == "0.6 秒"
-    d.mode_combo.setCurrentIndex(1)
+    d.mode_combo.setCurrentIndex(ColorPickerDialog.MODE_AUTO_PS)
     assert d.shortcut_button.text() == "PS:I" and not d.shortcut_button.isEnabled()
-    d.mode_combo.setCurrentIndex(2)
+    d.mode_combo.setCurrentIndex(ColorPickerDialog.MODE_MANUAL)
     side = min(d.wheel.width(), d.wheel.height())
     _, _, inner_d = HueRingWidget.ring_geometry(side)
     assert d.square.width() * 1.41421356237 <= inner_d
@@ -393,3 +394,197 @@ def test_group_tree_nested(qapp, win):
     # flat sources hide the tree
     t._show_refs([BrushRef(name="x", key="0")], "file", None)
     assert t.group.isHidden()
+
+
+def test_picker_dedup_eyedropper_and_bidirectional_csp_sync(qapp, monkeypatch):
+    import numpy as np
+    from PySide6.QtCore import QPointF, QSize, Qt
+    from PySide6.QtTest import QTest
+    import brush_bridge.gui.app as gui_app
+    from brush_bridge.apps.csp_sync import (
+        locate_csp_swatch_from_diff,
+        locate_csp_swatch_passive_change,
+        resolve_anchor_point,
+    )
+    from brush_bridge.gui import theme
+    from brush_bridge.gui.app import ColorPickerDialog
+
+    calls = []
+
+    def fake_sync_csp(x, y, shortcut=None, exclude_hwnd=0, expected_rgb=None,
+                      freeze_seconds=0.6, capture_anchor_out=None):
+        calls.append(("csp", expected_rgb))
+        if capture_anchor_out is not None:
+            capture_anchor_out["anchor"] = {"corner": "bl", "dx": 28, "dy": -60}
+        return True, "已同步到 CSP（测试）"
+
+    monkeypatch.setattr(gui_app, "sync_color_to_csp", fake_sync_csp)
+
+    d = ColorPickerDialog()
+    d.mode_combo.setCurrentIndex(ColorPickerDialog.MODE_AUTO_CSP)
+    d.show()
+    qapp.processEvents()
+
+    # 1. Rapid duplicate commits + Enter followed by focus loss must only sync ONCE.
+    d.hex_edit.setFocus()
+    d.hex_edit.setText("3388CC")
+    d.hex_edit.setModified(True)
+    QTest.keyClick(d.hex_edit, Qt.Key_Return)
+    # Simulate immediate focus loss / tablet duplicate release right after Enter
+    d._hex_changed()
+    d._on_pick_committed()
+    d._on_pick_committed()
+    assert _wait(qapp, lambda: len(calls) >= 1, 0.5)
+    _wait(qapp, lambda: False, 0.12)
+    assert len(calls) == 1
+    assert calls[0][1] == (0x33, 0x88, 0xCC)
+
+    # Explicit click on "同步" (force=True) still forces an immediate sync even for the same RGB.
+    d.sync_button.click()
+    qapp.processEvents()
+    assert len(calls) == 2
+
+    # 2. Reverse screen eyedropper updates active slot & HEX without overwriting inactive slot.
+    inactive_before = d.swatch.previous.name().lower()
+    d.apply_picked_rgb(0xE6, 0x55, 0x22, commit=True)
+    assert d.hex_edit.text() == "E65522"
+    assert (d.fields["r"].value(), d.fields["g"].value(), d.fields["b"].value()) == (0xE6, 0x55, 0x22)
+    assert d.swatch.previous.name().lower() == inactive_before
+    assert _wait(qapp, lambda: len(calls) == 3, 0.5)
+
+    # 3. Auto-calibration diff & passive dock swatch detection on synthetic CSP window frames.
+    win_rect = (100, 100, 1300, 900)  # 1200x800 CSP window
+    before = np.full((800, 1200, 3), 48, dtype=np.uint8)
+    after = before.copy()
+    # CSP left-toolbar 24x24 foreground swatch near bottom-left (x=18..42, y=710..734)
+    before[710:734, 18:42] = (40, 90, 200)
+    after[710:734, 18:42] = (230, 85, 34)
+    # Also draw a huge 200x200 canvas fill in the middle that must NOT beat the dock swatch
+    after[300:500, 500:700] = (230, 85, 34)
+    anchor = locate_csp_swatch_from_diff(before, after, win_rect, (230, 85, 34))
+    assert anchor is not None and anchor["corner"] == "bl"
+    px, py = resolve_anchor_point(win_rect, anchor)
+    assert 118 <= px <= 142 and 810 <= py <= 834
+
+    passive = locate_csp_swatch_passive_change(before, after, win_rect)
+    assert passive is not None
+    p_anchor, p_rgb = passive
+    assert p_rgb == (230, 85, 34) and p_anchor["corner"] == "bl"
+
+    # 4. Bidirectional "全程同步 CSP": CSP color change updates picker silently WITHOUT echoing back.
+    d.mode_combo.setCurrentIndex(ColorPickerDialog.MODE_LIVE_CSP)
+    d._save_csp_anchor(anchor)
+    d._poll_pause_until = 0.0
+    monkeypatch.setattr(gui_app, "find_csp_window", lambda exclude_hwnd=0: 9999)
+    monkeypatch.setattr(gui_app, "get_window_rect", lambda hwnd: win_rect)
+    monkeypatch.setattr(gui_app, "is_point_on_window", lambda hwnd, x, y: True)
+    monkeypatch.setattr(gui_app, "is_mouse_button_down", lambda: False)
+    monkeypatch.setattr(gui_app, "read_uniform_patch_rgb", lambda x, y, radius=3, max_spread=3: (24, 188, 140))
+
+    before_sync_count = len(calls)
+    # Two consecutive uniform polls confirm the new CSP color
+    d._poll_csp_foreground_color()
+    assert d.hex_edit.text() == "E65522"
+    d._poll_csp_foreground_color()
+    assert d.hex_edit.text() == "18BC8C"
+    assert (d.fields["r"].value(), d.fields["g"].value(), d.fields["b"].value()) == (24, 188, 140)
+    _wait(qapp, lambda: False, 0.08)
+    # Crucial: incoming CSP color change must NEVER fire outgoing sync_color_to_csp!
+    assert len(calls) == before_sync_count
+    d.close()
+
+    # 5. Interactive dark-blue starfield & frosted glass blur smoke check
+    sf = theme.Starfield()
+    sz = QSize(640, 420)
+    sf.set_pointer(QPointF(220.0, 180.0), sz, burst=True)
+    assert sf.step(0.03, sz) is True
+    blurred = sf.blurred_pixmap(sz, 1.0)
+    assert not blurred.isNull() and blurred.width() == 640
+
+
+def test_safe_filename_and_output_path_windows_edge_cases(tmp_path):
+    from brush_bridge.core.system import safe_filename, safe_output_path
+
+    assert safe_filename("嘉玛   画笔 ") == "嘉玛   画笔"
+    assert safe_filename("尾部带点...") == "尾部带点"
+    assert safe_filename('斜杠1/2:星*问?"<管>|') == "斜杠1_2_星_问___管__"
+    # Truncating at 120 characters must never re-expose a trailing space or dot.
+    assert not safe_filename("a" * 119 + " tail").endswith((" ", "."))
+    assert not safe_filename("a" * 119 + ".tail").endswith((" ", "."))
+    # Windows reserved device names must be escaped.
+    for reserved in ("CON", "prn", "Aux", "nul", "COM1", "lpt9", "NUL.txt"):
+        cleaned = safe_filename(reserved)
+        assert cleaned.startswith("_")
+
+    sai_exts = (".saitdat", ".bmp", ".ini")
+    assert safe_output_path(tmp_path / "嘉玛   画笔 .saitdat", known_suffixes=sai_exts) == tmp_path / "嘉玛   画笔.saitdat"
+    assert safe_output_path(tmp_path / "尾部带点..saitdat", known_suffixes=sai_exts) == tmp_path / "尾部带点.saitdat"
+    assert safe_output_path(tmp_path / "嘉玛   画笔 ", known_suffixes=sai_exts) == tmp_path / "嘉玛   画笔"
+    assert safe_output_path(tmp_path / "笔刷 v1.2", known_suffixes=sai_exts) == tmp_path / "笔刷 v1.2"
+    assert safe_output_path(tmp_path / "笔刷 v1.2.sut", known_suffixes=(".sut",)) == tmp_path / "笔刷 v1.2.sut"
+    assert safe_output_path(tmp_path / "NUL.abr", known_suffixes=(".abr",)) == tmp_path / "_NUL.abr"
+
+
+def test_export_trailing_space_and_special_names_all_codecs(tmp_path):
+    from brush_bridge.core.imaging import round_tip
+    from brush_bridge.core.model import Brush
+    from brush_bridge.core.plugin import load_plugins
+    from brush_bridge.formats.images import ImagesCodec
+    from brush_bridge.formats.sai2 import Sai2Codec
+
+    load_plugins()
+    tricky_names = ["嘉玛   画笔 ", "尾部带点.", "冒号:星号*画笔", "NUL"]
+    for idx, name in enumerate(tricky_names):
+        b = Brush(name=name, tips=[round_tip(48, 0.8)], size_px=48.0, spacing=0.2)
+        for c in convert.writable_codecs():
+            ext = c.extensions[0] if c.extensions else ""
+            out_path = tmp_path / f"case_{idx}" / c.id / (name + ext)
+            res = convert.export_detailed([b], c.id, out_path)
+            assert res.ok, f"export failed for {name!r} -> {c.id}: {res.entries}"
+            assert res.files and all(p.is_file() for p in res.files), f"missing files for {name!r} -> {c.id}"
+            assert res.report_path is not None and res.report_path.is_file()
+            assert not res.report_path.stem.endswith(" ")
+
+    # Direct codec calls with folder-style trailing space/dot names must also succeed.
+    b = Brush(name="嘉玛   画笔 ", tips=[round_tip(32, 0.8)], size_px=32.0, spacing=0.2)
+    for bad_dir in ("嘉玛   画笔 ", "尾部带点.", "NUL"):
+        sai_files = Sai2Codec().write([b], tmp_path / "direct_sai2" / bad_dir)
+        assert len(sai_files) >= 2 and all(f.is_file() for f in sai_files)
+        img_files = ImagesCodec().write([b], tmp_path / "direct_images" / bad_dir)
+        assert len(img_files) >= 1 and all(f.is_file() for f in img_files)
+
+
+def test_gui_export_sanitizes_default_save_filename(qapp, tmp_path, monkeypatch):
+    from pathlib import Path
+    from PySide6.QtWidgets import QFileDialog
+
+    from brush_bridge.core.imaging import round_tip
+    from brush_bridge.core.model import Brush, BrushRef
+    from brush_bridge.core.plugin import load_plugins
+    from brush_bridge.gui import app as gui_app
+
+    load_plugins()
+    monkeypatch.setenv("BRUSH_BRIDGE_EXPORT_DIR", str(tmp_path))
+    win = gui_app.MainWindow()
+    brush = Brush(name="嘉玛   画笔 / 1:2* ", tips=[round_tip(32, 0.8)], size_px=32.0, spacing=0.2)
+    ref = BrushRef(name=brush.name, key="k0", loader=lambda: brush)
+    win.transfer._show_refs([ref], "file", None)
+    win.transfer._check_all(True)
+
+    captured: list[str] = []
+
+    def fake_save_dialog(_parent, _title, default_path, _filter):
+        captured.append(default_path)
+        return "", ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", fake_save_dialog)
+    win.transfer._go()
+    win.close()
+
+    assert len(captured) == 1
+    suggested = Path(captured[0])
+    assert suggested.parent == tmp_path / "导出"
+    assert not suggested.stem.endswith((" ", "."))
+    assert all(ch not in suggested.name for ch in ':*?"<>|')
+
+

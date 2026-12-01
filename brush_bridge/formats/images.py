@@ -49,7 +49,9 @@ class ImagesCodec(FormatCodec):
     def write(self, brushes: list[Brush], out_path: Path, **options) -> list[Path]:
         """Each tip → black RGBA PNG (alpha = paint); textures → grayscale PNG."""
         out_path = Path(out_path)
-        folder = out_path.parent if out_path.suffix else out_path
+        folder = out_path.parent if out_path.suffix else (
+            out_path.with_name(safe_filename(out_path.name, "images")) if out_path.name else out_path
+        )
         folder.mkdir(parents=True, exist_ok=True)
         files: list[Path] = []
         for b in brushes:

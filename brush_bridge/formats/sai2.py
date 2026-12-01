@@ -1245,6 +1245,8 @@ class Sai2Codec(FormatCodec):
         """Write a SAI2 package folder (scatter/, brushfom/brshape/, brushtex/, custool/nrm/)."""
         out_path = Path(out_path)
         folder = out_path.with_suffix("") if out_path.suffix.lower() in self.extensions else out_path
+        if folder.name:
+            folder = folder.with_name(safe_filename(folder.name, "sai2_brush"))
         if folder.exists() and any(folder.iterdir()):
             folder = unique_path(folder)
         folder.mkdir(parents=True, exist_ok=True)

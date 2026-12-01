@@ -33,8 +33,8 @@
 3. 对新样本保存文件名、大小、修改时间、SHA-256、源/目标软件版本；商业文件只保存元数据和用户授权的必要证据，不复制进仓库。
 4. 先复现并分层：解析、文件结构、真实导入、真实笔迹。修改前留下失败证据。
 5. 只改能解释问题的最小范围；补有意义的回归测试或验证脚本。
-6. 运行与改动匹配的测试。涉及发布时再运行冻结构建、`verify_build.py` 和 `make_release.py`。
-7. 更新问题台账、反馈记录和 `STAGE_STATUS.md`；写清哪些结论仍是 `not_verified`。
+6. 运行与改动匹配的 `pytest` 测试。涉及发布时再运行 `scripts/build_exe.py`、`scripts/make_user_release.py`（或 `scripts/make_release.py`）和 `scripts/build_msi.py`。
+7. 更新问题台账、反馈记录和 `STAGE_STATUS.md`；写清哪些结论仍是 `not_verified`；不要在构建或文档中堆砌无意义的 SHA-256 哈希清单或 `--smoke-test` 冒烟步骤。
 
 ## 证据等级
 

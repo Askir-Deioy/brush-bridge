@@ -798,11 +798,25 @@ def params_to_brush(p: dict[str, Any], *, shape: Optional[Image.Image], grain: O
         br.warn("Procreate 的“桶形旋转（Apple Pencil Pro）改变颜色”无法转换，已忽略。")
 
     dilution = _clamp(_f(p, "dynamicsMix"))
+    pull = _clamp(_f(p, "dynamicsWetAccumulation"))
+    grade = _clamp(_f(p, "dynamicsMixSoftening"))
+    raw_load = _clamp(_f(p, "dynamicsLoad", 0.0))
     recursive = bool(p.get("renderingRecursiveMixing"))
-    if dilution > 0.001 or recursive:
-        br.wet = WetMix(enabled=True, mix=_clamp(_f(p, "dynamicsWetAccumulation")),
-                        load=_clamp(_f(p, "dynamicsLoad", 1.0)), wetness=dilution,
-                        color_stretch=_clamp(_f(p, "dynamicsMixSoftening")))
+    if dilution > 0.001 or (recursive and (pull > 0.001 or grade > 0.001)):
+        # In Procreate's Wet Mix panel, Charge (dynamicsLoad) is inactive when
+        # Dilution (dynamicsMix) is 0%, and Charge == 0% means "Disabled" (no
+        # finite paint depletion, NOT zero foreground pigment).  Keep explicit
+        # non-zero Charge values intact when Dilution > 0 for lossless
+        # round-trips, while ensuring undiluted or Charge-disabled brushes
+        # still deposit foreground paint in target engines like Krita.
+        if dilution <= 0.001:
+            eff_load = 1.0
+        elif raw_load <= 0.001:
+            eff_load = max(0.25, 1.0 - 0.75 * dilution)
+        else:
+            eff_load = raw_load
+        br.wet = WetMix(enabled=True, mix=pull, load=eff_load, wetness=dilution,
+                        color_stretch=grade)
 
     # --- things the neutral model cannot express ----------------------------------------------
     unsupported = [
