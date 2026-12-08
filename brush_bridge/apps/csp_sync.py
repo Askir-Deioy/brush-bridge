@@ -126,6 +126,31 @@ def read_csp_screen_picker_shortcut(khc_path: Optional[Path] = None) -> Optional
     return None
 
 
+def read_csp_swap_colors_shortcut(khc_path: Optional[Path] = None) -> tuple[str, int]:
+    """Read CSP's swap main/sub color shortcut from ``Shortcut/default.khc`` (defaults to ``('X', 0)``)."""
+    path = khc_path or default_khc_path()
+    if path is None or not path.is_file():
+        return ("X", 0)
+    try:
+        with sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True) as con:
+            rows = con.execute(
+                "SELECT shortcut, modifier, LOWER(menucommand) FROM shortcutmenu "
+                "WHERE LOWER(menucommand) IN ('colorchangeforeback', 'exchangeforeandbackcolor', 'swapmainandsubcolor') "
+                "OR LOWER(menucommand) LIKE '%fore%back%' "
+                "OR LOWER(menucommand) LIKE '%main%sub%' "
+                "ORDER BY CASE LOWER(menucommand) "
+                "WHEN 'colorchangeforeback' THEN 0 "
+                "WHEN 'exchangeforeandbackcolor' THEN 1 "
+                "ELSE 2 END"
+            ).fetchall()
+        for shortcut, modifier, _cmd in rows:
+            if shortcut and str(shortcut).upper() != "NULL":
+                return str(shortcut).strip().upper(), int(modifier or 0)
+    except Exception as exc:
+        log.debug("failed to read CSP swap shortcut %s: %s", path, exc)
+    return ("X", 0)
+
+
 def format_shortcut(shortcut: Optional[tuple[str, int]]) -> str:
     """Format a ``(key, modifier)`` tuple into human-readable form like ``Ctrl+F``."""
     if not shortcut:
@@ -584,33 +609,161 @@ def locate_csp_swatch_passive_change(
     return make_anchor_from_point(win_rect, left + cx, top + cy), rgb
 
 
+def locate_csp_sub_swatch_near_main(
+    frame_rgb: np.ndarray,
+    win_rect: tuple[int, int, int, int],
+    main_anchor: dict,
+    main_rgb: tuple[int, int, int],
+    expected_sub_rgb: Optional[tuple[int, int, int]] = None,
+) -> Optional[dict]:
+    """Locate CSP's adjacent/overlapping Sub Color swatch within ``±76px`` of ``main_anchor``."""
+    if frame_rgb is None or frame_rgb.ndim != 3 or frame_rgb.shape[2] != 3:
+        return None
+    main_pt = resolve_anchor_point(win_rect, main_anchor)
+    if main_pt is None:
+        return None
+    left, top, _r, _b = win_rect
+    mx, my = int(main_pt[0] - left), int(main_pt[1] - top)
+    h, w = frame_rgb.shape[:2]
+    if not (0 <= mx < w and 0 <= my < h):
+        return None
+
+    x0, x1 = max(0, mx - 76), min(w, mx + 77)
+    y0, y1 = max(0, my - 76), min(h, my + 77)
+    roi = frame_rgb[y0:y1, x0:x1]
+    rh, rw = roi.shape[:2]
+    if rh < 12 or rw < 12:
+        return None
+
+    roi16 = roi.astype(np.int16)
+    flat = np.zeros((rh, rw), dtype=bool)
+    flat[:-1, :-1] = (
+        (np.max(np.abs(roi16[:-1, 1:, :] - roi16[:-1, :-1, :]), axis=2) <= 2)
+        & (np.max(np.abs(roi16[1:, :-1, :] - roi16[:-1, :-1, :]), axis=2) <= 2)
+    )
+
+    main_arr = np.asarray(main_rgb, dtype=np.int16)[None, None, :]
+    exp_arr = np.asarray(expected_sub_rgb, dtype=np.int16)[None, None, :] if expected_sub_rgb is not None else None
+    matches_exp = (np.max(np.abs(roi16 - exp_arr), axis=2) <= 4) if exp_arr is not None else np.zeros((rh, rw), dtype=bool)
+    matches_main = np.max(np.abs(roi16 - main_arr), axis=2) <= 3
+
+    cmin = roi16.min(axis=2)
+    cmax = roi16.max(axis=2)
+    is_ui_gray = (cmin >= 28) & (cmax <= 82) & ((cmax - cmin) <= 3)
+
+    valid = flat & (~matches_main | matches_exp) & (~is_ui_gray | matches_exp)
+    lmx, lmy = mx - x0, my - y0
+    valid[max(0, lmy - 8):min(rh, lmy + 9), max(0, lmx - 8):min(rw, lmx + 9)] = False
+
+    core = _box_erode_bool(valid, k=7)
+    if not np.any(core):
+        return None
+
+    ys, xs = np.nonzero(core)
+    bins: dict[tuple[int, int], list[int]] = {}
+    for idx in range(len(xs)):
+        key = (int(xs[idx]) // 24, int(ys[idx]) // 24)
+        bins.setdefault(key, []).append(idx)
+
+    best_xy: Optional[tuple[int, int]] = None
+    best_score = 1e9
+    for indices in bins.values():
+        if len(indices) < 6:
+            continue
+        bx, by = xs[indices], ys[indices]
+        span_x = int(bx.max() - bx.min()) + 7
+        span_y = int(by.max() - by.min()) + 7
+        if max(span_x, span_y) < 10 or max(span_x, span_y) > 64:
+            continue
+        cx, cy = int(np.median(bx)), int(np.median(by))
+        dist = max(abs(cx - lmx), abs(cy - lmy))
+        if dist < 10 or dist > 76:
+            continue
+        color = roi16[cy, cx]
+        score = float(dist) + abs(span_x - span_y) * 2.0
+        if exp_arr is not None:
+            ed = int(np.max(np.abs(color - exp_arr[0, 0])))
+            score += ed * 3.0
+            if ed <= 4:
+                score -= 40.0
+        if score < best_score:
+            best_score = score
+            best_xy = (x0 + cx, y0 + cy)
+
+    if best_xy is None:
+        return None
+    return make_anchor_from_point(win_rect, left + best_xy[0], top + best_xy[1])
+
+
 # ---------------------------------------------------------------------------------------------
 # Window discovery & active eyedropper sync
 # ---------------------------------------------------------------------------------------------
+def _window_area(hwnd: int) -> int:
+    if sys.platform != "win32" or not hwnd:
+        return 0
+    rc = wintypes.RECT()
+    if not ctypes.windll.user32.GetWindowRect(wintypes.HWND(int(hwnd)), ctypes.byref(rc)):
+        return 0
+    return max(0, int(rc.right - rc.left)) * max(0, int(rc.bottom - rc.top))
+
+
+def _process_exe_basename(hwnd: int) -> str:
+    if sys.platform != "win32" or not hwnd:
+        return ""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    pid = wintypes.DWORD()
+    if not user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(pid)) or not pid.value:
+        return ""
+    hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not hproc:
+        return ""
+    try:
+        buf_len = wintypes.DWORD(4096)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        if not kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(buf_len)):
+            return ""
+        return Path(buf.value).name.lower()
+    finally:
+        kernel32.CloseHandle(hproc)
+
+
 def find_csp_window(exclude_hwnd: int = 0) -> Optional[int]:
-    """Return the top-level HWND of a running Clip Studio Paint window on Windows."""
+    """Return the main top-level HWND of a running Clip Studio Paint process on Windows."""
     if sys.platform != "win32":
         return None
     user32 = ctypes.windll.user32
-    found: list[int] = []
+    process_matches: list[tuple[int, int]] = []
+    title_matches: list[tuple[int, int]] = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def enum_proc(hwnd, _lparam):
-        if hwnd == exclude_hwnd or not user32.IsWindowVisible(hwnd):
+        h_int = int(hwnd)
+        if h_int == int(exclude_hwnd or 0) or not user32.IsWindowVisible(hwnd):
             return True
+        if hasattr(user32, "IsIconic") and user32.IsIconic(hwnd):
+            return True
+        area = _window_area(h_int)
+        if area <= 0:
+            return True
+        if _process_exe_basename(h_int) == "clipstudiopaint.exe":
+            process_matches.append((area, h_int))
         length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        title = buf.value
-        if "CLIP STUDIO PAINT" in title.upper():
-            found.append(int(hwnd))
-            return False
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            if "CLIP STUDIO PAINT" in buf.value.upper():
+                title_matches.append((area, h_int))
         return True
 
     user32.EnumWindows(enum_proc, 0)
-    return found[0] if found else None
+    if process_matches:
+        process_matches.sort(reverse=True)
+        return process_matches[0][1]
+    if title_matches:
+        title_matches.sort(reverse=True)
+        return title_matches[0][1]
+    return None
 
 
 def find_photoshop_window(exclude_hwnd: int = 0) -> Optional[int]:
@@ -652,6 +805,46 @@ def return_focus_to_csp(exclude_hwnd: int = 0) -> bool:
     return bool(user32.SetForegroundWindow(hwnd))
 
 
+def _tap_shortcut(shortcut: tuple[str, int]) -> bool:
+    if sys.platform != "win32" or not shortcut:
+        return False
+    vk = _key_to_vk(shortcut[0])
+    if vk is None:
+        return False
+    user32 = ctypes.windll.user32
+    mod = shortcut[1]
+    mods_down = []
+    if mod & MOD_CTRL:
+        mods_down.append(VK_CONTROL)
+    if mod & MOD_SHIFT:
+        mods_down.append(VK_SHIFT)
+    if mod & MOD_ALT:
+        mods_down.append(VK_MENU)
+    for m_vk in mods_down:
+        user32.keybd_event(m_vk, 0, 0, 0)
+    user32.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.012)
+    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+    for m_vk in reversed(mods_down):
+        user32.keybd_event(m_vk, 0, KEYEVENTF_KEYUP, 0)
+    return True
+
+
+def send_shortcut_to_csp(shortcut: tuple[str, int] = ("X", 0), exclude_hwnd: int = 0) -> bool:
+    """Activate running CSP and tap ``shortcut`` (e.g. ``('X', 0)`` to swap Main/Sub colors)."""
+    if sys.platform != "win32":
+        return False
+    hwnd = find_csp_window(exclude_hwnd=exclude_hwnd)
+    if not hwnd:
+        return False
+    user32 = ctypes.windll.user32
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.03)
+    return _tap_shortcut(shortcut)
+
+
 def sync_color_to_csp(
     swatch_x: int,
     swatch_y: int,
@@ -660,11 +853,14 @@ def sync_color_to_csp(
     expected_rgb: Optional[tuple[int, int, int]] = None,
     freeze_seconds: float = 0.6,
     capture_anchor_out: Optional[dict] = None,
+    target_slot: int = 0,
+    swap_shortcut: Optional[tuple[str, int]] = None,
+    expected_sub_rgb: Optional[tuple[int, int, int]] = None,
 ) -> tuple[bool, str]:
     """Trigger CSP's screen eyedropper shortcut and sample ``(swatch_x, swatch_y)``.
 
-    When ``capture_anchor_out`` is provided and ``expected_rgb`` is set, also captures before/after
-    snapshots of CSP's window to auto-locate CSP's foreground color swatch for bidirectional sync.
+    When ``target_slot == 1`` (Sub Color), swaps CSP's active color via ``swap_shortcut`` (default ``X``),
+    samples the Sub Color swatch, then swaps back so CSP's Main/Sub slots both stay in sync.
     """
     if sys.platform != "win32":
         return False, "当前系统不支持 Win32 联动（已复制 HEX）"
@@ -699,7 +895,7 @@ def sync_color_to_csp(
     before_rgb = None
     csp_rect = None
     excl = ()
-    if capture_anchor_out is not None and expected_rgb is not None:
+    if capture_anchor_out is not None and expected_rgb is not None and int(target_slot) == 0:
         csp_rect = get_window_rect(hwnd)
         picker_rect = get_window_rect(exclude_hwnd) if exclude_hwnd else None
         excl = (picker_rect,) if picker_rect else ()
@@ -707,10 +903,21 @@ def sync_color_to_csp(
             l0, t0, r0, b0 = csp_rect
             before_rgb = capture_screen_rect_rgb(l0, t0, r0 - l0, b0 - t0)
 
-    ok, msg = _sync_screen_picker(
-        hwnd, target_x, target_y, shortcut=sc, expected_rgb=expected_rgb,
-        freeze_seconds=freeze_seconds, restore_key=None, label="CSP",
-    )
+    swap_sc = swap_shortcut or ("X", 0)
+    if int(target_slot) == 1:
+        if not send_shortcut_to_csp(swap_sc, exclude_hwnd=exclude_hwnd):
+            return False, "无法切换到 CSP 副色槽位（已复制 HEX）"
+        time.sleep(0.035)
+
+    try:
+        ok, msg = _sync_screen_picker(
+            hwnd, target_x, target_y, shortcut=sc, expected_rgb=expected_rgb,
+            freeze_seconds=freeze_seconds, restore_key=None, label="CSP" if int(target_slot) == 0 else "CSP 副色",
+        )
+    finally:
+        if int(target_slot) == 1:
+            time.sleep(0.025)
+            send_shortcut_to_csp(swap_sc, exclude_hwnd=exclude_hwnd)
 
     if ok and before_rgb is not None and csp_rect is not None and expected_rgb is not None:
         if freeze_seconds < 0.05:
@@ -722,6 +929,12 @@ def sync_color_to_csp(
             if anchor is not None:
                 capture_anchor_out["anchor"] = anchor
                 capture_anchor_out["hwnd"] = hwnd
+                exp_sub = expected_sub_rgb or capture_anchor_out.get("expected_sub_rgb")
+                sub_anchor = locate_csp_sub_swatch_near_main(
+                    after_rgb, csp_rect, anchor, expected_rgb, expected_sub_rgb=exp_sub
+                )
+                if sub_anchor is not None:
+                    capture_anchor_out["sub_anchor"] = sub_anchor
 
     return ok, msg
 

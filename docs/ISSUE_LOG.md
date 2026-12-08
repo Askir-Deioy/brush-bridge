@@ -1,6 +1,6 @@
 # 问题台账
 
-最后整理：2026-12-01。状态只在有证据时更新：`open`、`investigating`、`fixed_pending_real_app`、`verified`、`wont_fix`。
+最后整理：2026-12-08。状态只在有证据时更新：`open`、`investigating`、`fixed_pending_real_app`、`verified`、`wont_fix`。
 
 | 编号 | 状态 | 问题 | 当前证据 | 下一步 |
 |---|---|---|---|---|
@@ -23,6 +23,8 @@
 | BB-017 | fixed_pending_real_app | Procreate 转 Krita 笔刷无法涂出、需开关涂抹长度、动态纹理出现静态重复图案网格（`褶皱笔刷(1).brushset` #18/#24/#25/#31） | 已定位 3 处根因并在 0.5.20 修复、随 **0.6.0** 打包发布：(1) `procreate.py` 修正湿混启用条件及 `dynamicsMix=0`/`dynamicsLoad=0`(Disabled) 颜料量语义；(2) `krita.py` 为 `colorsmudge` 显式写入 `SmudgeRateUseNewEngine=true`、`SmudgeRateSmearAlpha=true`、`SmudgeRadiusVersion=2` 并禁止写出 `SmudgeRate=0` 的死涂抹预设；(3) `krita.py` 将 Procreate 稀疏暗底动态滚动纹理改用 `MaskingBrush`（双重笔刷遮罩）近似而非静态 `Texture/Pattern`。详见 `docs/feedback/2026-11-29-Procreate转Krita涂抹与动态纹理反馈.md`；已生成 `褶皱笔刷_0.5.20_修复测试.bundle` 并完成 0.6.0 全量回归 | 在 Krita 中导入 0.6.0 导出结果或 `褶皱笔刷_0.5.20_修复测试.bundle`，实机确认 #18、#24、#25、#31 及其他褶皱笔刷可直接绘制且无静态重复环形网格 |
 | BB-018 | fixed_pending_real_app | V-HSV 独立取色器自动同步重复触发两次；补充屏幕反向吸色与 CSP 全程双向同步 | 已在 **0.6.0** 修复并新增功能：(1) 去掉 `sync_to_target` 中的事件重入与冗余状态，改用单实例合并定时器 `_sync_timer`、`_syncing` 锁、`isModified()` 判断与同色短窗去重，单测确认只触发 1 次（手动点击「同步」仍强制执行）；(2) 新增带 `9×9` 放大镜的「吸色」反向屏幕取色按钮；(3) 新增下拉选项「全程同步 CSP」，支持自动差分/被动工具栏识别/右键手动定位 CSP 前景色块，通过 `7×7` 均匀色块双次轮询静默回写独立取色器且不回声触发 | 在本机 CSP 4.2 实机体验 0.6.0 取色器的单次同步、屏幕吸色与「全程同步 CSP」双向联动 |
 | BB-019 | fixed_pending_real_app | 笔刷名称含尾空格/尾点/特殊字符或 Windows 保留名导致导出失败（`jiama.abr` 转 SAI2 报 `Errno 2` 找不到 `安装说明.txt`） | 已在 **0.6.1** 全链路修复：(1) 确认属通病——`gui/app.py` 单笔刷默认保存路径未调用 `safe_filename()`，含 `/:*?"<>\|` 或 `NUL` 会影响全部目标格式；目录型导出（`sai2.py` 剥离 `.saitdat` 后直接建目录、`images.py` 无后缀目录）因 Windows 静默去除目录末尾空格/句点而直接触发 `Errno 2` 或 `files=[]`；(2) 加固 `safe_filename()`（截断后再去尾空格/句点、转义 `CON/PRN/AUX/NUL/COM1-9/LPT1-9`），新增 `safe_output_path()` 接入 `reporting.py`/`convert.py`，并在 `gui/app.py`、`sai2.py`、`images.py` 同步清洗；(3) `jiama.abr` 与 8 组边界名跨全部 11 种可写格式文件级导出回读通过，新增 3 项回归单测。详见 `docs/feedback/2026-12-01-笔刷名称尾空格与非法路径导出失败反馈.md` | 用 0.6.1 转换 `jiama.abr` 至 SAI2 后在 SAI2 中实际导入确认工具与笔尖可用 |
+| BB-020 | fixed_pending_real_app | V-HSV 色轮「全程同步 CSP」偶发掉线，且双色板永远只同步一个色板 | 已在 **0.7.0** 修复：(1) `find_csp_window` 改为 `QueryFullProcessImageNameW` 校验 `CLIPStudioPaint.exe` 并挑选面积最大的顶层主窗口（排除浏览器标签页与小浮动窗）；(2) 移除 `_anchor_miss_count >= 8` 自动清空锚点逻辑，使鼠标悬停、弹窗遮挡或切换透明色期间永不丢失已锁定锚点；(3) 新增副色块自动邻域定位 `locate_csp_sub_swatch_near_main`、CSP 主/副色切换快捷键自动读取 `read_csp_swap_colors_shortcut`（默认 `X`）及 `target_slot=1` 的 `X → 取色 → X` 副色同步与双槽位独立轮询回写，新增单测通过 | 在本机 CSP 4.2 实机体验 0.7.0 主/副双色板双向同步与长时间绘画不掉线 |
+| BB-021 | fixed_pending_real_app | 主界面常驻重绘与窗口缩放/列表滚动卡顿；补充合规 `.sut` 文件级防卡顿轻量化工具 | 已在 **0.7.0** 优化并新增工具：(1) `Starfield` 指针光晕快速衰减并在粒子静止后自动 `stop()` 定时器实现 **0 FPS 静置零重绘**；(2) 窗口缩放期间复用旧尺寸高斯模糊贴图并经 `140ms` 防抖重建，消除拖拽缩放期间的逐帧 CPU 大图模糊；(3) 移除 `QGraphicsOpacityEffect` 离屏 FBO 淡入特效并预缓存 `BrushDelegate` 画笔/颜色对象；(4) `03 便捷工具` 新增 `.sut` 文件级防卡顿诊断与独立副本导出（`csp_optimize.py`） | 在 Windows 实机对比 0.7.0 主窗口静置 CPU 占用、缩放流畅度及轻量化 `.sut` 导入 CSP 的绘制帧率 |
 
 ## 记录规则
 

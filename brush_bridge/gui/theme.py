@@ -527,12 +527,15 @@ class Starfield:
                 self._pointer.y() + (self._pointer_target.y() - self._pointer.y()) * lerp,
             )
             idle = time.monotonic() - self._last_pointer_move
-            if idle < 0.7:
+            if idle < 0.28:
                 self._pointer_energy = min(1.0, self._pointer_energy + dt * 2.5)
             else:
-                self._pointer_energy = max(0.25, self._pointer_energy - dt * 0.45)
+                self._pointer_energy = max(0.0, self._pointer_energy - dt * 4.6)
+                if self._pointer_energy <= 0.01:
+                    self._pointer = None
+                    self._pointer_target = None
         else:
-            self._pointer_energy = max(0.0, self._pointer_energy - dt * 1.6)
+            self._pointer_energy = max(0.0, self._pointer_energy - dt * 4.6)
             if self._pointer_energy <= 0.01:
                 self._pointer = None
 
@@ -582,7 +585,7 @@ class Starfield:
                 alive.append(pt)
         self._particles = alive
 
-        recent_move = (time.monotonic() - self._last_pointer_move) < 1.4
+        recent_move = (time.monotonic() - self._last_pointer_move) < 0.45
         return bool(self._particles) or recent_move or max_disp > 0.25
 
     def pixmap(self, size: QSize, dpr: float = 1.0) -> QPixmap:
@@ -591,9 +594,11 @@ class Starfield:
             self._cache, self._key = self.render(size.width(), size.height(), dpr), key
         return self._cache
 
-    def blurred_pixmap(self, size: QSize, dpr: float = 1.0) -> QPixmap:
+    def blurred_pixmap(self, size: QSize, dpr: float = 1.0, allow_stale_scale: bool = False) -> QPixmap:
         key = (size.width(), size.height(), round(dpr, 2))
         if self._blur_cache is not None and self._blur_key == key:
+            return self._blur_cache
+        if allow_stale_scale and self._blur_cache is not None and self._blur_key is not None:
             return self._blur_cache
         base = self.pixmap(size, 1.0)
         w, h = max(1, size.width()), max(1, size.height())
@@ -670,10 +675,15 @@ class Starfield:
         p.end()
         return pm
 
-    def paint(self, painter: QPainter, size: QSize, dpr: float = 1.0) -> None:
+    def paint(self, painter: QPainter, size: QSize, dpr: float = 1.0, allow_stale_scale: bool = False) -> None:
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.drawPixmap(0, 0, self.pixmap(size, dpr))
+        key = (size.width(), size.height(), round(dpr, 2))
+        if allow_stale_scale and self._cache is not None and self._key is not None and self._key != key:
+            src = QRectF(0, 0, self._cache.width(), self._cache.height())
+            painter.drawPixmap(QRectF(0, 0, size.width(), size.height()), self._cache, src)
+        else:
+            painter.drawPixmap(0, 0, self.pixmap(size, dpr))
 
         w, h = float(max(1, size.width())), float(max(1, size.height()))
         ptr = self._pointer if self._pointer_energy > 0.02 else None
@@ -783,6 +793,7 @@ def paint_frosted_glass(
     radius: float = 2.0,
     opacity: float = 1.0,
     accent_edge: Optional[str] = None,
+    window_size: Optional[QSize] = None,
 ) -> None:
     """Paint dark #0D0D18 frosted glass with crisp 1px architectural hairline & poster ticks."""
     if panel_rect.width() <= 2 or panel_rect.height() <= 2 or opacity <= 0.01:
@@ -795,11 +806,18 @@ def paint_frosted_glass(
     painter.setClipPath(path)
 
     dpr = blurred_bg.devicePixelRatioF() or 1.0
+    if window_size is not None:
+        blurred_logical_w = blurred_bg.width() / dpr
+        blurred_logical_h = blurred_bg.height() / dpr
+        sx = blurred_logical_w / max(1.0, float(window_size.width()))
+        sy = blurred_logical_h / max(1.0, float(window_size.height()))
+    else:
+        sx = sy = 1.0
     src = QRectF(
-        panel_rect.left() * dpr,
-        panel_rect.top() * dpr,
-        panel_rect.width() * dpr,
-        panel_rect.height() * dpr,
+        panel_rect.left() * sx * dpr,
+        panel_rect.top() * sy * dpr,
+        panel_rect.width() * sx * dpr,
+        panel_rect.height() * sy * dpr,
     )
     painter.drawPixmap(panel_rect, blurred_bg, src)
 

@@ -28,7 +28,7 @@ PRODUCT_NAME = "Brush Bridge"
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = runpy.run_path(str(ROOT / "brush_bridge" / "__init__.py"))["__version__"]
 PRODUCT_VERSION = ".".join(VERSION.split(".")[:3])
-MANUFACTURER = "askir"
+MANUFACTURER = "CanderFlower, askir"
 
 
 def _set_utf8_codepage(package: Path) -> None:
@@ -112,7 +112,7 @@ def build(source: Path, output: Path) -> Path:
         db,
         "MainFeature",
         "Brush Bridge",
-        "Brush Bridge 笔刷格式转换工具（作者：askir，本软件完全免费）",
+        "Brush Bridge 笔刷格式转换工具（原作者：CanderFlower · 维护：askir，完全免费开源）",
         1,
     )
     feature.set_current()
@@ -132,7 +132,7 @@ def build(source: Path, output: Path) -> Path:
             path = source / name
             if path.is_dir():
                 _add_tree(db, cab, install, path, msilib.make_id(name), name)
-        for name in ("使用说明.md", "第三方说明.md", "LICENSE"):
+        for name in ("使用说明.md", "第三方说明.md", "第三方开源与免责声明.md", "LICENSE"):
             path = source / name
             if path.is_file():
                 if not install.component:
@@ -163,7 +163,7 @@ def build(source: Path, output: Path) -> Path:
                 gui_component,
                 f"[#{gui_key}]",
                 None,
-                "Brush Bridge 笔刷格式转换（作者 askir，完全免费）",
+                "Brush Bridge 笔刷格式转换（原作者 CanderFlower · 维护 askir，免费开源）",
                 None,
                 icon_name,
                 0,
@@ -183,8 +183,8 @@ def build(source: Path, output: Path) -> Path:
         "Property",
         [
             ("ARPPRODUCTICON", "BrushBridgeIcon"),
-            ("ARPHELPLINK", "https://github.com/CanderFlower/brush-bridge"),
-            ("ARPURLINFOABOUT", "https://github.com/CanderFlower/brush-bridge"),
+            ("ARPHELPLINK", "https://github.com/Askir-Deioy/brush-bridge"),
+            ("ARPURLINFOABOUT", "https://github.com/Askir-Deioy/brush-bridge"),
             ("ARPNOMODIFY", "1"),
             ("ARPNOREPAIR", "1"),
         ],

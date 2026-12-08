@@ -2,9 +2,10 @@
 
 > 维护入口：先看 [项目维护总览](docs/MAINTENANCE_GUIDE_ZH.md)、[问题台账](docs/ISSUE_LOG.md) 和 [反馈记录模板](docs/FEEDBACK_TEMPLATE_ZH.md)。每次用户反馈都应在 `docs/feedback/` 留下带日期的记录；文件级回读、目标软件导入和真实笔迹验收分开记载。
 
-作者：askir。本软件完全免费。
+原作者：CanderFlower · 二次开发与维护：askir。本软件完全免费开源（MIT），严禁任何收费倒卖。
+特别鸣谢：所有参与跨软件实机测试、提交报错样本与改进建议的画师及测试人员。
 
-> 当前版本 **0.6.1**：修复笔刷名含尾空格、尾点、特殊字符或 Windows 保留设备名导致导出失败的问题（`BB-019`）；延续 0.6.0 构成主义海报排版 + `#0D0D18` 深海暗蓝互动星空 + 毛玻璃界面（全界面无 emoji），独立 V-HSV 取色器支持防重复单次同步、屏幕放大镜反向吸色与「全程同步 CSP」双向联动，并合入独立 `.brushpkg` 主存档、画世界 Pro BRU、Procreate→Krita 湿混与动态纹理修复、SAI2 便捷工具。先看 [中文快速开始](docs/QUICKSTART_ZH.md)、[文件规范](docs/BRUSHPKG.md) 和 [实现与验收状态](docs/IMPLEMENTATION_STATUS.md)。下文保留上游功能介绍，其中实机兼容和“无损”描述不代表本地版本已经完成对应验收。
+> 当前版本 **0.7.0**：(1) V-HSV 独立取色器修复「全程同步 CSP」偶发掉线（进程校验主窗口 + 锚点永久保留防误擦除），并升级为**主色 + 副色双色板双向同步**（`BB-020`）；(2) 全局界面性能减负——静置时星空 0 FPS 零 CPU 占用、窗口缩放 `140ms` 防抖复用高斯模糊、移除离屏透明度特效（`BB-021`）；(3) 「03 便捷工具」新增合规文件级 **CSP `.sut` 笔刷防卡顿轻量化**诊断与独立副本导出；(4) 完善双作者署名、开源组件许可证与免责声明（[`docs/THIRD_PARTY_ZH.md`](docs/THIRD_PARTY_ZH.md)）、关于/反馈邮箱与自愿赞助弹窗，以及免费静态官网 [`site/index.html`](site/index.html)。先看 [中文快速开始](docs/QUICKSTART_ZH.md)、[文件规范](docs/BRUSHPKG.md) 和 [实现与验收状态](docs/IMPLEMENTATION_STATUS.md)。下文保留上游功能介绍，其中实机兼容和“无损”描述不代表本地版本已经完成对应验收。
 
 **在 Photoshop、Clip Studio Paint (CSP)、优动漫、Procreate、画世界 Pro、SAI2、Krita、GIMP、MyPaint 之间转换笔刷文件的桌面工具。**
 面向画师设计：打开笔刷文件 → 勾选笔刷 → 选择目标格式和导出位置 → 完成转换。
@@ -100,10 +101,12 @@ python scripts/make_release.py --out ..\\BrushBridge-0.5.0-Windows --force  # �
 
 欢迎提交 Issue 附上无法导入的笔刷文件（请确认你有权分享）。
 
-## 许可
+## 反馈、赞助与许可
 
-MIT。本仓库不包含任何商业笔刷；测试用的公开笔刷在测试时下载，来源与许可见 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)。
-Photoshop、Clip Studio Paint、Procreate、PaintTool SAI、Krita、GIMP、MyPaint 是其各自所有者的商标，本项目与它们无关。
+- **问题反馈**：可在 [GitHub Issues](https://github.com/Askir-Deioy/brush-bridge/issues) 提交，或发送邮件至专用反馈邮箱 `brushbridge@outlook.com`（软件右上角「关于 / 反馈与赞助」支持一键复制）。
+- **自愿赞助**：软件永久免费开源、无任何功能限制；欢迎通过 [爱发电主页 (afdian.com/a/askir)](https://afdian.com/a/askir) 或软件右上角「关于 / 反馈与赞助」扫码自愿支持后续维护。
+- **开源许可与免责声明**：项目代码采用 MIT 许可证（保留原作者 `CanderFlower` 与维护者 `askir` 版权声明）；运行时组件许可证（含 `PySide6-Essentials / Qt 6` 的 `LGPL-3.0-only` 动态链接说明）与免责声明详见 [docs/THIRD_PARTY_ZH.md](docs/THIRD_PARTY_ZH.md) 及 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)。
+- **商标声明**：Photoshop、Clip Studio Paint、优动漫、Procreate、画世界 Pro、PaintTool SAI、Krita、GIMP、MyPaint 均为其各自所有者的商标，本项目为独立第三方开源工具，与上述厂商无官方隶属或背书关系。
 
 ---
 

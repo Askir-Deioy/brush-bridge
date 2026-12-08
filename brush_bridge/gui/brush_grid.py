@@ -472,6 +472,34 @@ class BrushDelegate(QStyledItemDelegate):
         self.model = model
         self.proxy = proxy
         self._lines: dict[tuple, tuple[str, str]] = {}
+        self._card_checked_start = QColor(24, 44, 92, 205)
+        self._card_checked_end = QColor(13, 21, 46, 222)
+        self._card_hover_start = QColor(22, 30, 58, 184)
+        self._card_hover_end = QColor(13, 15, 30, 200)
+        self._card_normal_start = QColor(16, 18, 34, 158)
+        self._card_normal_end = QColor(11, 12, 23, 182)
+        self._checked_border_pen = QPen(ACCENT, 1.6)
+        self._hover_border_pen = QPen(QColor(155, 190, 255, 115), 1.1)
+        self._normal_border_pen = QPen(theme.qcolor(theme.STARDUST_RGBA), 1.0)
+        self._focus_pen = QPen(QColor(139, 178, 255, 160), 1.1, Qt.DashLine)
+        self._spec_start_hover = QColor(195, 216, 255, 58)
+        self._spec_start_idle = QColor(195, 216, 255, 34)
+        self._spec_end = QColor(195, 216, 255, 12)
+        self._thumb_empty_pen = QPen(QColor(150, 175, 230, 28), 1.0)
+        self._thumb_empty_brush = QColor(255, 255, 255, 8)
+        self._checked_overlay = QColor(63, 120, 255, 32)
+        self._checked_box_pen = QPen(QColor(180, 210, 255, 220), 1.1)
+        self._checked_box_brush = QColor(ACCENT)
+        self._check_pen = QPen(QColor("white"), 2.4, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin)
+        self._unchecked_chip_top = QColor(232, 236, 248, 248)
+        self._unchecked_chip_top_idle = QColor(232, 236, 248, 238)
+        self._unchecked_chip_bottom = QColor(172, 184, 212, 248)
+        self._unchecked_chip_bottom_idle = QColor(172, 184, 212, 238)
+        self._unchecked_chip_pen = QPen(QColor(13, 13, 24, 190), 1.3)
+        self._checked_text = QColor("#FFFFFF")
+        self._hover_text = QColor("#DCE3F2")
+        self._normal_text = QColor(theme.TEXT)
+        self._ellipsis_text = QColor(theme.TEXT_3)
 
     def sizeHint(self, option, index) -> QSize:
         return QSize(GRID.width() - 4, GRID.height() - 4)
@@ -514,24 +542,24 @@ class BrushDelegate(QStyledItemDelegate):
         # Constructivist planar card: sharp 2px geometry, architectural top rule on checked cards
         if checked:
             fill = QLinearGradient(card.topLeft(), card.bottomRight())
-            fill.setColorAt(0.0, QColor(24, 44, 92, 205))
-            fill.setColorAt(1.0, QColor(13, 21, 46, 222))
+            fill.setColorAt(0.0, self._card_checked_start)
+            fill.setColorAt(1.0, self._card_checked_end)
             painter.setBrush(fill)
-            painter.setPen(QPen(ACCENT, 1.6))
+            painter.setPen(self._checked_border_pen)
         elif hover:
             fill = QLinearGradient(card.topLeft(), card.bottomRight())
-            fill.setColorAt(0.0, QColor(22, 30, 58, 184))
-            fill.setColorAt(1.0, QColor(13, 15, 30, 200))
+            fill.setColorAt(0.0, self._card_hover_start)
+            fill.setColorAt(1.0, self._card_hover_end)
             painter.setBrush(fill)
-            painter.setPen(QPen(QColor(155, 190, 255, 115), 1.1))
+            painter.setPen(self._hover_border_pen)
         else:
             fill = QLinearGradient(card.topLeft(), card.bottomRight())
-            fill.setColorAt(0.0, QColor(16, 18, 34, 158))
-            fill.setColorAt(1.0, QColor(11, 12, 23, 182))
+            fill.setColorAt(0.0, self._card_normal_start)
+            fill.setColorAt(1.0, self._card_normal_end)
             painter.setBrush(fill)
-            painter.setPen(QPen(theme.qcolor(theme.STARDUST_RGBA), 1.0))
+            painter.setPen(self._normal_border_pen)
         if focus and not checked:
-            painter.setPen(QPen(QColor(139, 178, 255, 160), 1.1, Qt.DashLine))
+            painter.setPen(self._focus_pen)
         painter.drawRoundedRect(card, 2, 2)
 
         # Crisp top specular edge (plus bold cobalt poster bar when selected)
@@ -539,8 +567,8 @@ class BrushDelegate(QStyledItemDelegate):
             painter.fillRect(QRectF(card.left() + 1, card.top() + 1, card.width() - 2, 2.5), ACCENT)
         else:
             spec_grad = QLinearGradient(card.left(), card.top(), card.right(), card.top())
-            spec_grad.setColorAt(0.0, QColor(195, 216, 255, 58 if hover else 34))
-            spec_grad.setColorAt(1.0, QColor(195, 216, 255, 12))
+            spec_grad.setColorAt(0.0, self._spec_start_hover if hover else self._spec_start_idle)
+            spec_grad.setColorAt(1.0, self._spec_end)
             painter.setPen(QPen(spec_grad, 1.0))
             painter.drawLine(QPointF(card.left() + 2, card.top() + 1), QPointF(card.right() - 2, card.top() + 1))
 
@@ -552,31 +580,31 @@ class BrushDelegate(QStyledItemDelegate):
         if pm is not None:
             painter.drawPixmap(tr, pm)
         else:
-            painter.setPen(QPen(QColor(150, 175, 230, 28), 1))
-            painter.setBrush(QColor(255, 255, 255, 8))
+            painter.setPen(self._thumb_empty_pen)
+            painter.setBrush(self._thumb_empty_brush)
             painter.drawPath(thumb_path)
-            painter.setPen(QColor(theme.TEXT_3))
+            painter.setPen(self._ellipsis_text)
             painter.drawText(tr, Qt.AlignCenter, "...")
         if checked:
-            painter.fillPath(thumb_path, QColor(63, 120, 255, 32))
+            painter.fillPath(thumb_path, self._checked_overlay)
 
         # check box (top-left corner, sharp architectural 2px square)
         cb = QRectF(r.left() + 6, r.top() + 6, 22, 22)
         if checked:
-            painter.setPen(QPen(QColor(180, 210, 255, 220), 1.1))
-            painter.setBrush(ACCENT)
+            painter.setPen(self._checked_box_pen)
+            painter.setBrush(self._checked_box_brush)
             painter.drawRoundedRect(cb, 2, 2)
             path = QPainterPath(QPointF(cb.left() + 5.5, cb.top() + 11.5))
             path.lineTo(cb.left() + 9.5, cb.top() + 15.5)
             path.lineTo(cb.left() + 16.5, cb.top() + 7)
-            painter.setPen(QPen(QColor("white"), 2.4, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
+            painter.setPen(self._check_pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawPath(path)
         else:
             chip = QLinearGradient(cb.topLeft(), cb.bottomLeft())
-            chip.setColorAt(0.0, QColor(232, 236, 248, 248 if hover else 238))
-            chip.setColorAt(1.0, QColor(172, 184, 212, 248 if hover else 238))
-            painter.setPen(QPen(QColor(13, 13, 24, 190), 1.3))
+            chip.setColorAt(0.0, self._unchecked_chip_top if hover else self._unchecked_chip_top_idle)
+            chip.setColorAt(1.0, self._unchecked_chip_bottom if hover else self._unchecked_chip_bottom_idle)
+            painter.setPen(self._unchecked_chip_pen)
             painter.setBrush(chip)
             painter.drawRoundedRect(cb, 2, 2)
 
@@ -587,7 +615,7 @@ class BrushDelegate(QStyledItemDelegate):
         fm = QFontMetrics(font)
         text_w = r.width() - 10
         l1, l2 = self._split(fm, self.model.refs[row].name or "", text_w)
-        painter.setPen(QColor("#FFFFFF") if checked else QColor("#DCE3F2") if hover else QColor(theme.TEXT))
+        painter.setPen(self._checked_text if checked else self._hover_text if hover else self._normal_text)
         y = tr.bottom() + 5
         painter.drawText(QRect(r.left() + 5, y, text_w, fm.height()), Qt.AlignHCenter | Qt.AlignVCenter, l1)
         if l2:

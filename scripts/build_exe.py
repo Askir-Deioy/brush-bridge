@@ -54,6 +54,11 @@ def main() -> int:
         "--collect-submodules", "brush_bridge",
         "--add-data", f"{ROOT / 'brush_bridge' / 'gui' / 'icon.png'};brush_bridge/gui",
         "--add-data", f"{ROOT / 'brush_bridge' / 'formats' / 'csp_material_template.json'};brush_bridge/formats",
+    ]
+    sponsor_qr = ROOT / "brush_bridge" / "gui" / "sponsor_qr.png"
+    if sponsor_qr.is_file():
+        args.extend(["--add-data", f"{sponsor_qr};brush_bridge/gui"])
+    args.extend([
         "--exclude-module", "tkinter",
         "--exclude-module", "PySide6.QtWebEngineCore",
         "--exclude-module", "PySide6.Qt3DCore",
@@ -64,7 +69,7 @@ def main() -> int:
         "--workpath", str(ROOT / "build"),
         "--specpath", str(ROOT / "build"),
         str(launcher),
-    ]
+    ])
     # Pillow's conda build keeps codec DLLs under Library/bin.  The clean
     # build PATH above intentionally omits that directory, so PyInstaller
     # cannot discover these dependencies automatically.  Bundle the small

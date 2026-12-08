@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brush Bridge — 免费开源跨软件笔刷转换与绘画辅助工具</title>
+<style>
+:root {
+  --bg-0: #070710;
+  --bg-1: #0d0d18;
+  --bg-2: #101224;
+  --panel: rgba(16, 19, 36, 0.86);
+  --border: rgba(145, 175, 235, 0.24);
+  --border-strong: #3f78ff;
+  --text: #eef2fb;
+  --muted: #9aa6c4;
+  --accent: #3f78ff;
+  --accent-hi: #7aa7ff;
+  --warn-bg: rgba(215, 58, 73, 0.16);
+  --warn-border: #e05263;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: radial-gradient(circle at 82% 12%, rgba(36, 62, 138, 0.22), transparent 46%),
+              linear-gradient(160deg, var(--bg-0) 0%, var(--bg-1) 52%, var(--bg-2) 100%);
+  color: var(--text);
+  font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif;
+  line-height: 1.65;
+}
+main { max-width: 1080px; margin: 0 auto; padding: 40px 20px 64px; }
+.hero {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 2px;
+  padding: 32px 28px;
+  position: relative;
+}
+.anti-resale {
+  display: inline-block;
+  padding: 4px 12px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: #ffb8c0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  border-radius: 2px;
+  margin-bottom: 14px;
+}
+h1 {
+  margin: 0;
+  font-size: clamp(32px, 5vw, 54px);
+  letter-spacing: 0.06em;
+  line-height: 1.12;
+}
+.sub { color: var(--muted); margin: 10px 0 0; font-size: 16px; }
+.ver-tag { color: var(--accent-hi); font-family: Consolas, monospace; font-weight: 700; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 11px 20px;
+  background: var(--accent);
+  color: #fff;
+  text-decoration: none;
+  font-weight: 700;
+  border: 1px solid var(--accent-hi);
+  border-radius: 2px;
+  cursor: pointer;
+  font-size: 14px;
+  transition: filter 0.15s ease;
+}
+.btn:hover { filter: brightness(1.12); }
+.btn.secondary {
+  background: rgba(25, 32, 58, 0.9);
+  border-color: var(--border);
+  color: var(--text);
+}
+.btn.disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+h2 {
+  margin: 44px 0 16px;
+  font-size: 19px;
+  letter-spacing: 0.05em;
+  color: var(--accent-hi);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+}
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 18px;
+}
+.card h3 { margin: 0 0 8px; font-size: 16px; color: #fff; }
+.card p { margin: 0; color: var(--muted); font-size: 14px; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  font-size: 14px;
+}
+th, td { padding: 10px 14px; border: 1px solid var(--border); text-align: left; }
+th { color: var(--accent-hi); background: rgba(24, 34, 68, 0.55); }
+.two-col {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 16px;
+}
+@media (max-width: 760px) {
+  .two-col { grid-template-columns: 1fr; }
+}
+.qr-box {
+  border: 1px dashed var(--border);
+  padding: 18px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  min-height: 170px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.qr-box img { max-width: 180px; max-height: 180px; border-radius: 2px; }
+code {
+  background: rgba(255, 255, 255, 0.06);
+  padding: 2px 6px;
+  border-radius: 2px;
+  font-family: Consolas, monospace;
+}
+footer {
+  margin-top: 48px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 13px;
+}
+a.inline { color: var(--accent-hi); text-decoration: none; }
+a.inline:hover { text-decoration: underline; }
+</style>
+<script>
+// ==================== 站点单处配置区（改这里即可更新全站下载链接与邮箱） ====================
+const SITE_CONFIG = {
+  version: "0.7.0",
+  githubLatestUrl: "https://github.com/Askir-Deioy/brush-bridge/releases/latest",
+  releaseMsi: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.0-user/BrushBridge-0.7.0-User.msi",
+  releaseZip: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.0-user/BrushBridge-0.7.0-User.zip",
+  repository: "https://github.com/Askir-Deioy/brush-bridge",
+  // 国内网盘分流：把空字符串 "" 换成实际分享链接后，按钮会自动激活可点！
+  mirrors: [
+    { name: "国内分流 1 · 123云盘 / 蓝奏云（免登录高速）", url: "", note: "推荐国内画师首选直连下载" },
+    { name: "国内分流 2 · 夸克网盘", url: "", note: "备用高速镜像（含便携 ZIP 与 MSI）" },
+    { name: "国内分流 3 · 百度网盘", url: "", note: "长期归档镜像" }
+  ],
+  // 专用问题反馈邮箱
+  feedbackEmail: "brushbridge@outlook.com",
+  // 爱发电赞助二维码与主页链接
+  sponsorQr: "sponsor_qr.png",
+  sponsorLink: "https://afdian.com/a/askir"
+};
+</script>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <div class="anti-resale">完全免费开源（MIT） · 严禁闲鱼 / 淘宝等任何平台收费倒卖</div>
+    <h1>BRUSH BRIDGE</h1>
+    <p class="sub">
+      面向画师的跨软件笔刷转换器与绘画辅助工具 &nbsp;|&nbsp;
+      当前版本 <span class="ver-tag" id="ver"></span>
+    </p>
+    <div class="actions">
+      <a class="btn" id="btn-msi" href="#">Windows 安装包 (.msi)</a>
+      <a class="btn secondary" id="btn-zip" href="#">免安装便携版 (.zip)</a>
+      <a class="btn secondary" id="btn-latest" href="#" target="_blank" rel="noopener">GitHub Releases 主源</a>
+      <a class="btn secondary" id="btn-repo" href="#" target="_blank" rel="noopener">GitHub 开源仓库</a>
+    </div>
+  </section>
+
+  <h2>01 // 国内高速网盘分流</h2>
+  <section class="grid" id="mirror-grid"></section>
+
+  <h2>02 // 核心能力</h2>
+  <section class="grid">
+    <article class="card">
+      <h3>9 大绘画软件笔刷互转</h3>
+      <p>支持 Photoshop、CSP、优动漫、Procreate、SAI2、画世界 Pro、Krita、GIMP、MyPaint 互转，内置 <code>.brushpkg</code> 独立主存档避免链式转换反复损耗。</p>
+    </article>
+    <article class="card">
+      <h3>SAI2 V-HSV 双色板实时联动</h3>
+      <p>精确还原 SAI2 V-HSV 混色空间，独立置顶悬浮，支持屏幕放大镜反向吸色与 CSP 主/副双色板全程双向同步。</p>
+    </article>
+    <article class="card">
+      <h3>CSP 笔刷防卡顿轻量化 &amp; SAI2 管理</h3>
+      <p>纯文件级检测 <code>.sut</code> 超大贴图、过密间距与高开销水彩边缘并导出流畅副本；支持本机 SAI2 工具读取、备份安装与导出。</p>
+    </article>
+  </section>
+
+  <h2>03 // 支持格式一览</h2>
+  <table>
+    <thead>
+      <tr><th>软件</th><th>读取格式</th><th>导出格式</th><th>说明</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Adobe Photoshop</td><td>.abr (v1/v2/v6/v10)</td><td>.abr (v6.2 兼容)</td><td>支持将新版 ABR 降级供 CSP / SAI2 / Krita 读取</td></tr>
+      <tr><td>Clip Studio Paint (CSP)</td><td>.sut</td><td>.sut</td><td>支持多笔尖、彩色素材保留与防卡顿轻量化体检</td></tr>
+      <tr><td>优动漫 PAINT</td><td>.sut</td><td>.sut</td><td>与 CSP 共用 .sut 容器，实机兼容独立记录</td></tr>
+      <tr><td>Procreate</td><td>.brush / .brushset</td><td>.brushset / .brush</td><td>支持湿混与稀疏动态纹理向桌面软件近似映射</td></tr>
+      <tr><td>PaintTool SAI Ver.2</td><td>工具目录 / .saitdat / .bmp</td><td>SAI2 工具与素材目录</td><td>附带安装说明，或通过便捷工具一键备份安装</td></tr>
+      <tr><td>画世界 Pro</td><td>.bru</td><td>.bru</td><td>支持移动端导入导出及 v8 参数型基础笔刷</td></tr>
+      <tr><td>Krita</td><td>.bundle / .kpp</td><td>.bundle / .kpp</td><td>兼容 Krita 4 / Krita 5 资源包与涂抹引擎预设</td></tr>
+      <tr><td>GIMP</td><td>.gbr / .gih / .vbr</td><td>.gbr / .gih / .vbr</td><td>支持单笔尖与多笔尖管道笔刷</td></tr>
+      <tr><td>MyPaint</td><td>.myb</td><td>.myb (+ _prev.png)</td><td>兼容 MyPaint 1.1+ / GIMP / Krita MyPaint 引擎</td></tr>
+    </tbody>
+  </table>
+
+  <h2>04 // 作者署名、问题反馈与自愿赞助</h2>
+  <section class="two-col">
+    <div class="card">
+      <h3>制作人员与问题反馈</h3>
+      <p style="color: var(--text); margin-bottom: 8px;"><strong>原作者：CanderFlower · 二次开发与维护：askir</strong></p>
+      <p style="margin-bottom: 14px;">特别鸣谢：所有参与跨软件实机测试、提交报错样本与改进建议的画师及测试人员。</p>
+      <p style="margin-bottom: 10px;">
+        常规 Bug 建议优先提交 <a class="inline" id="issue-link" href="#" target="_blank" rel="noopener">GitHub Issues</a>；
+        涉及个人购买的付费/私密商业笔刷报错样本，可连同生成的 <code>.report.json</code> 发送至反馈邮箱（仅作兼容性修复排查，绝不公开入库）：
+      </p>
+      <div class="actions" style="margin-top: 12px;">
+        <code id="email-text" style="padding: 8px 12px; font-size: 14px;"></code>
+        <button class="btn secondary" id="copy-email-btn" type="button">复制反馈邮箱</button>
+      </div>
+    </div>
+    <div class="card">
+      <h3>自愿赞助支持</h3>
+      <p style="margin-bottom: 12px;">本软件永久免费开源，无任何功能限制；赞助纯属自愿，仅用于支持后续维护开发。</p>
+      <div class="qr-box" id="qr-container">
+        <img id="qr-img" alt="赞助二维码" style="display:none;">
+        <span id="qr-placeholder">赞助码准备中（将 sponsor_qr.png 放入站点目录即可自动显示）</span>
+      </div>
+      <div class="actions" id="sponsor-link-row" style="display:none; margin-top: 10px;">
+        <a class="btn secondary" id="sponsor-link-btn" href="#" target="_blank" rel="noopener">前往赞助主页</a>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <p><strong>开源许可声明：</strong>Brush Bridge 基于 MIT License 发布（Copyright © 2026 CanderFlower and Brush Bridge contributors; Modifications Copyright © 2026 askir）。Windows 发行包内动态链接的 PySide6-Essentials / Qt 6 遵循 LGPL-3.0-only（<code>--onedir</code> 分发保留用户替换 Qt 动态库的权利），Pillow 遵循 HPND，NumPy 遵循 BSD-3-Clause，Python 遵循 PSF-2.0，PyInstaller 适用 GPL-2.0 Bootloader Exception。</p>
+    <p><strong>免责与商标声明：</strong>本软件按“现状（AS IS）”提供，操作前请务必备份原笔刷与绘画软件配置；跨引擎转换属于近似映射，不承诺笔触逐像素一致。Adobe、Photoshop、CELSYS、CLIP STUDIO PAINT、优动漫、Savage Interactive、Procreate、SYSTEMAX、PaintTool SAI、Krita、GIMP、MyPaint、画世界 Pro 等商标归各自权利人所有，本项目与上述官方无任何隶属或授权关系。</p>
+  </footer>
+</main>
+
+<script>
+document.getElementById("ver").textContent = "v" + SITE_CONFIG.version;
+document.getElementById("btn-msi").href = SITE_CONFIG.releaseMsi;
+document.getElementById("btn-zip").href = SITE_CONFIG.releaseZip;
+document.getElementById("btn-latest").href = SITE_CONFIG.githubLatestUrl;
+document.getElementById("btn-repo").href = SITE_CONFIG.repository;
+document.getElementById("issue-link").href = SITE_CONFIG.repository + "/issues";
+
+const emailText = document.getElementById("email-text");
+emailText.textContent = SITE_CONFIG.feedbackEmail;
+document.getElementById("copy-email-btn").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(SITE_CONFIG.feedbackEmail);
+    document.getElementById("copy-email-btn").textContent = "已复制邮箱";
+    setTimeout(() => { document.getElementById("copy-email-btn").textContent = "复制反馈邮箱"; }, 1800);
+  } catch (_) {}
+});
+
+const mirrorGrid = document.getElementById("mirror-grid");
+SITE_CONFIG.mirrors.forEach((m) => {
+  const card = document.createElement("article");
+  card.className = "card";
+  const ready = Boolean(m.url && !m.url.startsWith("TODO"));
+  const btnHtml = ready
+    ? `<a class="btn secondary" style="margin-top:12px;" href="${m.url}" target="_blank" rel="noopener">前往下载</a>`
+    : `<span class="btn secondary disabled" style="margin-top:12px;">链接准备中（暂请走 GitHub 主源）</span>`;
+  card.innerHTML = `<h3>${m.name}</h3><p>${m.note || ""}</p>${btnHtml}`;
+  mirrorGrid.appendChild(card);
+});
+
+if (SITE_CONFIG.sponsorQr) {
+  const img = document.getElementById("qr-img");
+  img.onload = () => {
+    img.style.display = "block";
+    document.getElementById("qr-placeholder").style.display = "none";
+  };
+  img.onerror = () => {
+    img.style.display = "none";
+  };
+  img.src = SITE_CONFIG.sponsorQr;
+}
+if (SITE_CONFIG.sponsorLink) {
+  document.getElementById("sponsor-link-row").style.display = "flex";
+  document.getElementById("sponsor-link-btn").href = SITE_CONFIG.sponsorLink;
+}
+</script>
+</body>
+</html>

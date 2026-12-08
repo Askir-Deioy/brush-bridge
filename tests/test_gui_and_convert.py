@@ -588,3 +588,238 @@ def test_gui_export_sanitizes_default_save_filename(qapp, tmp_path, monkeypatch)
     assert all(ch not in suggested.name for ch in ':*?"<>|')
 
 
+def test_star_timer_stops_when_starfield_settles_and_resize_debounces_blur(qapp, monkeypatch):
+    from PySide6.QtGui import QPaintEvent
+    from brush_bridge.gui import app as gui_app, theme
+
+    window = gui_app.MainWindow()
+    window.resize(900, 640)
+    window.show()
+    qapp.processEvents()
+
+    # Simulate interactive (non-offscreen) tick settling to 0 FPS idle
+    monkeypatch.setattr(theme, "is_offscreen", lambda: False)
+    monkeypatch.setattr(window._starfield, "step", lambda _dt, _size: False)
+    monkeypatch.setattr(window.transfer.thumb_loader, "busy", lambda: False)
+
+    window._star_timer.start()
+    window._on_star_tick()
+    assert not window._star_timer.isActive()
+
+    # Warm initial blur cache, then verify live resize reuses stale cache without PIL GaussianBlur
+    window._starfield.blurred_pixmap(window.size(), window.devicePixelRatioF(), allow_stale_scale=False)
+    calls: list[bool] = []
+    orig_blurred = window._starfield.blurred_pixmap
+
+    def tracked_blurred(size, dpr=1.0, allow_stale_scale=False):
+        calls.append(bool(allow_stale_scale))
+        return orig_blurred(size, dpr, allow_stale_scale=allow_stale_scale)
+
+    monkeypatch.setattr(window._starfield, "blurred_pixmap", tracked_blurred)
+    window.resize(940, 680)
+    assert window._resize_blur_timer.isActive()
+    window.paintEvent(QPaintEvent(window.rect()))
+    assert calls and calls[-1] is True
+
+    assert _wait(qapp, lambda: not window._resize_blur_timer.isActive(), 0.5)
+    window.paintEvent(QPaintEvent(window.rect()))
+    assert calls[-1] is False
+    window.close()
+
+
+def test_find_csp_window_process_verification_and_dual_swatch_sync(qapp, monkeypatch):
+    import numpy as np
+    from brush_bridge.apps import csp_sync
+    from brush_bridge.gui import app as gui_app
+
+    # 1. Process-verified find_csp_window ignores browser tabs with "Clip Studio Paint" in title
+    monkeypatch.setattr(csp_sync.sys, "platform", "win32")
+    windows = [101, 102, 103]
+    areas = {101: 1920 * 1080, 102: 1400 * 900, 103: 400 * 300}
+    exes = {101: "chrome.exe", 102: "clipstudiopaint.exe", 103: "clipstudiopaint.exe"}
+    titles = {101: "Clip Studio Paint Tutorial - Chrome", 102: "画布 1", 103: "色轮"}
+
+    class FakeUser32:
+        def EnumWindows(self, callback, value):
+            for hwnd in windows:
+                callback(hwnd, value)
+
+        def IsWindowVisible(self, _hwnd):
+            return True
+
+        def IsIconic(self, _hwnd):
+            return False
+
+        def GetWindowTextLengthW(self, hwnd):
+            return len(titles[hwnd])
+
+        def GetWindowTextW(self, hwnd, buffer, _length):
+            buffer.value = titles[hwnd]
+
+    orig_windll = csp_sync.ctypes.windll
+    monkeypatch.setattr(csp_sync.ctypes, "windll", type("W", (), {"user32": FakeUser32()})())
+    monkeypatch.setattr(csp_sync, "_window_area", lambda h: areas[h])
+    monkeypatch.setattr(csp_sync, "_process_exe_basename", lambda h: exes[h])
+    assert csp_sync.find_csp_window() == 102
+    monkeypatch.setattr(csp_sync.ctypes, "windll", orig_windll)
+
+    # 2. Adjacent sub-swatch auto-discovery near main swatch
+    frame = np.full((200, 200, 3), 48, dtype=np.uint8)
+    frame[120:144, 18:42] = (220, 60, 40)   # Main swatch
+    frame[136:160, 34:58] = (30, 140, 230)  # Overlapping Sub swatch (bottom-right)
+    win_rect = (0, 0, 200, 200)
+    main_anc = csp_sync.make_anchor_from_point(win_rect, 28, 130)
+    sub_anc = csp_sync.locate_csp_sub_swatch_near_main(
+        frame, win_rect, main_anc, (220, 60, 40), expected_sub_rgb=(30, 140, 230)
+    )
+    assert sub_anc is not None
+    sx, sy = csp_sync.resolve_anchor_point(win_rect, sub_anc)
+    assert 34 <= sx <= 58 and 136 <= sy <= 160
+
+    # 3. Anchor survives >= 12 consecutive missed reads (hover / popup / transparent checkerboard)
+    dialog = gui_app.ColorPickerDialog()
+    dialog.show()
+    qapp.processEvents()
+    dialog.mode_combo.setCurrentIndex(dialog.MODE_LIVE_CSP)
+    dialog._save_csp_anchor({"corner": "tl", "dx": 40, "dy": 40}, slot=0)
+    dialog._save_csp_anchor({"corner": "tl", "dx": 80, "dy": 40}, slot=1)
+    dialog._poll_pause_until = 0.0
+
+    monkeypatch.setattr(gui_app, "find_csp_window", lambda exclude_hwnd=0: 321)
+    monkeypatch.setattr(gui_app, "get_window_rect", lambda _hwnd: (0, 0, 500, 400))
+    monkeypatch.setattr(gui_app, "is_point_on_window", lambda _h, _x, _y: True)
+    monkeypatch.setattr(gui_app, "is_mouse_button_down", lambda: False)
+    monkeypatch.setattr(gui_app, "read_uniform_patch_rgb", lambda *_a, **_kw: None)
+
+    for _ in range(15):
+        dialog._poll_csp_foreground_color()
+    assert dialog._csp_anchor == {"corner": "tl", "dx": 40, "dy": 40}
+    assert dialog._csp_sub_anchor == {"corner": "tl", "dx": 80, "dy": 40}
+
+    # 4. Dual-swatch incoming polling updates BOTH Main (slot 0) and Sub (slot 1) without echoing
+    sent_calls = []
+
+    def fake_sync_csp(*args, **kwargs):
+        sent_calls.append(kwargs)
+        return True, "ok"
+
+    monkeypatch.setattr(gui_app, "sync_color_to_csp", fake_sync_csp)
+    samples = iter([(18, 92, 210), (240, 180, 45), (18, 92, 210), (240, 180, 45)])
+    monkeypatch.setattr(gui_app, "read_uniform_patch_rgb", lambda *_a, **_kw: next(samples))
+
+    dialog._poll_csp_foreground_color()
+    dialog._poll_csp_foreground_color()
+    assert dialog._rgb_for_slot(0) == (18, 92, 210)
+    assert dialog._rgb_for_slot(1) == (240, 180, 45)
+    assert len(sent_calls) == 0
+
+    # 5. Outgoing Sub-slot sync passes target_slot=1 & swap_shortcut, and swap button sends swap key to CSP
+    dialog.swatch.active_slot = 1
+    dialog._on_slot_switched(1)
+    assert len(sent_calls) == 0  # merely switching slot to inspect must NOT overwrite CSP main color
+    dialog.sync_to_target(force=True)
+    assert len(sent_calls) == 1
+    assert sent_calls[-1]["target_slot"] == 1
+    assert sent_calls[-1]["swap_shortcut"] == dialog.csp_swap_shortcut
+
+    swap_keys = []
+    monkeypatch.setattr(gui_app, "send_shortcut_to_csp", lambda sc, exclude_hwnd=0: swap_keys.append(sc) or True)
+    dialog._on_slots_swapped()
+    assert swap_keys == [dialog.csp_swap_shortcut]
+    dialog.close()
+
+
+def test_csp_sut_lag_optimizer_and_prerelease_meta_and_about_dialog(qapp, tmp_path):
+    from pathlib import Path
+    import sqlite3
+    from PIL import Image
+    from brush_bridge import __version__, meta
+    from brush_bridge.core.model import Brush, DualTip, EdgeEffect, Texture, WetMix
+    from brush_bridge.formats.csp import CspCodec
+    from brush_bridge.formats.csp_optimize import analyze_sut, optimize_sut_file
+    from brush_bridge.gui.app import AboutSponsorDialog, MainWindow
+
+    assert __version__ == "0.7.0"
+
+    # 1. Create a heavy synthetic .sut with 1200x1200 tip, 1024x1024 texture & dual tip, dense spacing, watercolor border & mixing
+    big_tip = Image.new("L", (1200, 1200), 220)
+    big_tex = Image.new("L", (1024, 1024), 180)
+    big_dual = Image.new("L", (900, 900), 200)
+    heavy = Brush(
+        name="超重厚涂大笔刷",
+        size_px=280.0,
+        spacing=0.02,
+        tips=[big_tip],
+        texture=Texture(image=big_tex, depth=0.7),
+        dual=DualTip(image=big_dual, size_px=140.0),
+        edge=EdgeEffect(opacity=0.65, darken=0.5),
+        wet=WetMix(enabled=True, mix=0.6, load=0.5),
+    )
+    src_sut = tmp_path / "heavy_test.sut"
+    CspCodec().write([heavy], src_sut)
+    with sqlite3.connect(str(src_sut)) as conn:
+        cols = {row[1] for row in conn.execute('PRAGMA table_info("Variant")')}
+        updates = []
+        if "BrushUseWaterColor" in cols:
+            updates.append('"BrushUseWaterColor" = 1')
+        if "BrushMixColor" in cols:
+            updates.append('"BrushMixColor" = 1')
+        if "BrushInterval" in cols:
+            updates.append('"BrushInterval" = 2.0')
+        if updates:
+            conn.execute(f'UPDATE "Variant" SET {", ".join(updates)}')
+            conn.commit()
+    orig_bytes = src_sut.read_bytes()
+
+    report = analyze_sut(src_sut)
+    assert report.level in ("可优化", "易卡顿")
+    assert report.max_tip_px == 1200
+    assert report.issues
+
+    # Balanced mode: preserves native MaterialFile while tuning SQLite parameters; never overwrites original
+    out_dir = tmp_path / "optimized"
+    bal_path, bal_changes = optimize_sut_file(src_sut, out_dir, mode="balanced", reencode_large_materials=False)
+    assert bal_path.is_file() and bal_path != src_sut
+    assert src_sut.read_bytes() == orig_bytes
+    assert bal_changes
+    read_bal = CspCodec().read(bal_path)
+    assert len(read_bal) == 1 and read_bal[0].tips[0].size == (1200, 1200)
+
+    # Aggressive mode + reencode_large_materials=True: shrinks 1200x1200 tip down to <= 512px
+    agg_path, agg_changes = optimize_sut_file(src_sut, out_dir, mode="aggressive", reencode_large_materials=True)
+    assert agg_path.is_file() and agg_path != bal_path
+    assert any("512" in c or "缩减" in c for c in agg_changes)
+    read_agg = CspCodec().read(agg_path)
+    assert len(read_agg) == 1 and max(read_agg[0].tips[0].size) <= 512
+    assert src_sut.read_bytes() == orig_bytes
+
+    # 2. Verify GUI UtilityPage CspBrushOptimizeCard + AboutSponsorDialog
+    win = MainWindow()
+    card = win.tools.csp_optimize_card
+    card.load_paths([src_sut])
+    assert card.export_button.isEnabled()
+    assert card.files.count() == 1
+
+    about = AboutSponsorDialog(__version__, win)
+    assert "CanderFlower" in meta.CREDITS_LINE and "askir" in meta.CREDITS_LINE
+    about._copy_email()
+    assert qapp.clipboard().text() == meta.FEEDBACK_EMAIL
+    about.close()
+    win.close()
+
+    # 3. Verify LICENSE, THIRD_PARTY_ZH.md, and static download site compliance
+    repo_root = Path(__file__).resolve().parents[1]
+    lic = (repo_root / "LICENSE").read_text(encoding="utf-8")
+    assert "CanderFlower" in lic and "askir" in lic
+
+    tp = (repo_root / "docs" / "THIRD_PARTY_ZH.md").read_text(encoding="utf-8")
+    assert "LGPL-3.0" in tp and "CanderFlower" in tp and "askir" in tp
+
+    site_html = (repo_root / "site" / "index.html").read_text(encoding="utf-8")
+    assert "MyPaint" in site_html and "Infinite Painter" not in site_html
+    assert "SITE_CONFIG" in site_html and ("严禁" in site_html or "倒卖" in site_html)
+
+
+
+
+
