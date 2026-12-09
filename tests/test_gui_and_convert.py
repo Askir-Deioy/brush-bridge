@@ -739,7 +739,7 @@ def test_csp_sut_lag_optimizer_and_prerelease_meta_and_about_dialog(qapp, tmp_pa
     from brush_bridge.formats.csp_optimize import analyze_sut, optimize_sut_file
     from brush_bridge.gui.app import AboutSponsorDialog, MainWindow
 
-    assert __version__ == "0.7.0"
+    assert __version__ == "0.7.1"
 
     # 1. Create a heavy synthetic .sut with 1200x1200 tip, 1024x1024 texture & dual tip, dense spacing, watercolor border & mixing
     big_tip = Image.new("L", (1200, 1200), 220)

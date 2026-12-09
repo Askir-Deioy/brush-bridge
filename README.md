@@ -5,7 +5,7 @@
 原作者：CanderFlower · 二次开发与维护：askir。本软件完全免费开源（MIT），严禁任何收费倒卖。
 特别鸣谢测试人员：怎见青山、红辣椒大王、小亚、77、茉莉白团、Elowen_e、希治阁，以及所有参与跨软件实机测试、提交报错样本与改进建议的画师与朋友。
 
-> 当前版本 **0.7.0**：(1) V-HSV 独立取色器修复「全程同步 CSP」偶发掉线（进程校验主窗口 + 锚点永久保留防误擦除），并升级为**主色 + 副色双色板双向同步**（`BB-020`）；(2) 全局界面性能减负——静置时星空 0 FPS 零 CPU 占用、窗口缩放 `140ms` 防抖复用高斯模糊、移除离屏透明度特效（`BB-021`）；(3) 「03 便捷工具」新增合规文件级 **CSP `.sut` 笔刷防卡顿轻量化**诊断与独立副本导出；(4) 完善双作者署名、开源组件许可证与免责声明（[`docs/THIRD_PARTY_ZH.md`](docs/THIRD_PARTY_ZH.md)）、关于/反馈邮箱与自愿赞助弹窗，以及免费静态官网 [`site/index.html`](site/index.html)。先看 [中文快速开始](docs/QUICKSTART_ZH.md)、[文件规范](docs/BRUSHPKG.md) 和 [实现与验收状态](docs/IMPLEMENTATION_STATUS.md)。下文保留上游功能介绍，其中实机兼容和“无损”描述不代表本地版本已经完成对应验收。
+> 当前版本 **0.7.1**：深度修复导出的 `.abr` 在 **Photoshop 2024** 提示“版本不兼容”的 5 处底层二进制与描述符缺陷（`BB-022`：补齐纹理 `patt` VMAL 缺失的 92 字节 26 槽结构与 raw/RLE 自动选择、移除伪键 `"Sctr"` 改为原生 `scatterDynamics`、补全 `usePaintDynamics` 四项与完整 `PbTl`/`ErTl`/`MixB` 工具选项、全参数钳位及旧版损坏 `.abr` 自动重建修复）；并包含 **0.7.0** 的 V-HSV 主/副双色板双向同步（`BB-020`）、全局界面 0 FPS 静置减负（`BB-021`）、CSP `.sut` 防卡顿轻量化、双作者署名与静态官网 [`site/index.html`](site/index.html)。先看 [中文快速开始](docs/QUICKSTART_ZH.md)、[文件规范](docs/BRUSHPKG.md) 和 [实现与验收状态](docs/IMPLEMENTATION_STATUS.md)。下文保留上游功能介绍，其中实机兼容和“无损”描述不代表本地版本已经完成对应验收。
 
 **在 Photoshop、Clip Studio Paint (CSP)、优动漫、Procreate、画世界 Pro、SAI2、Krita、GIMP、MyPaint 之间转换笔刷文件的桌面工具。**
 面向画师设计：打开笔刷文件 → 勾选笔刷 → 选择目标格式和导出位置 → 完成转换。

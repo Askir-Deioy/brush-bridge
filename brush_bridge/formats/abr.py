@@ -14,6 +14,7 @@ written as v6.2, which is the most common "cannot import" problem this module fi
 from __future__ import annotations
 
 import io
+import math
 import mmap
 import struct
 import threading
@@ -374,18 +375,25 @@ def decode_channel(r: _Reader, end: int) -> Optional[tuple[np.ndarray, int]]:
 
 
 def encode_channel(img: Image.Image, top: int = 0, left: int = 0) -> bytes:
-    """8-bit RLE VMAL channel (written flag included)."""
+    """8-bit VMAL channel (written flag included), selecting PackBits RLE or raw bytes safely."""
     a = np.asarray(img.convert("L"), dtype=np.uint8)
     h, w = a.shape
+    raw_bytes = a.tobytes()
     rows = [packbits_encode_row(a[y].tobytes()) for y in range(h)]
+    rle_len = 2 * h + sum(len(x) for x in rows)
+    use_rle = h > 0 and w > 0 and rle_len < len(raw_bytes) and all(len(x) <= 65535 for x in rows)
     body = _Writer()
     body.u32(8)
     for v in (top, left, top + h, left + w):
         body.i32(v)
     body.u16(8)
-    body.u8(1)
-    body.raw(struct.pack(f">{h}H", *[len(x) for x in rows]))
-    body.raw(b"".join(rows))
+    if use_rle:
+        body.u8(1)
+        body.raw(struct.pack(f">{h}H", *[len(x) for x in rows]))
+        body.raw(b"".join(rows))
+    else:
+        body.u8(0)
+        body.raw(raw_bytes)
     data = body.getvalue()
     return struct.pack(">II", 1, len(data)) + data
 
@@ -478,7 +486,7 @@ def parse(path: Path) -> AbrFile:
     if version in (1, 2):
         af.legacy = _parse_legacy(d, version, path)
         return af
-    if version not in (6, 7, 8, 9, 10):
+    if not (6 <= version <= 12):
         raise ValueError(f"unsupported ABR version {version}")
     af.sections = _scan_sections(d)
     if "samp" in af.sections:
@@ -679,9 +687,45 @@ _BLEND_TO = {
     "H   ": "hue", "Strt": "saturation", "Clr ": "color", "Lmns": "luminosity", "blendDivide": "divide",
 }
 _BLEND_FROM = {v: k for k, v in _BLEND_TO.items()}
+_TEX_BLEND_MODES = frozenset({
+    "Mltp", "Sbtr", "Drkn", "Ovrl", "CDdg", "CBrn", "linearBurn", "hardMix", "linearHeight", "Hght",
+})
+_MAX_TIP_DIM = 5000
+_MAX_PATTERN_DIM = 4096
 
 # brVr.bVTy control values
 _OFF, _FADE, _PRESSURE, _TILT, _WHEEL, _ROTATION, _INIT_DIR, _DIRECTION = range(8)
+
+
+def _clamp(value: float, lo: float, hi: float, default: Optional[float] = None) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return lo if default is None else default
+    if not math.isfinite(v):
+        return lo if default is None else default
+    return max(lo, min(hi, v))
+
+
+def _norm_angle(deg: float) -> float:
+    try:
+        v = float(deg)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(v):
+        return 0.0
+    if -180.0 <= v <= 180.0:
+        return v
+    return ((v + 180.0) % 360.0) - 180.0
+
+
+def _resize_if_needed(img: Image.Image, max_dim: int) -> Image.Image:
+    if img.width <= max_dim and img.height <= max_dim:
+        return img
+    scale = max_dim / float(max(img.width, img.height))
+    nw = max(1, int(round(img.width * scale)))
+    nh = max(1, int(round(img.height * scale)))
+    return img.resize((nw, nh), Image.Resampling.LANCZOS)
 
 
 def _dyn(v: Desc, minimum: float) -> Dynamic:
@@ -735,7 +779,9 @@ def preset_to_brush(af: AbrFile, idx: int) -> Brush:
             br.angle_follow_stroke = True
         br.roundness_jitter = p.sub("roundnessDynamics").num("jitter") / 100
     if p.get("useScatter", False):
-        br.scatter = p.num("Sctr") / 100
+        br.scatter = p.sub("scatterDynamics").num("jitter") / 100
+        if br.scatter == 0.0 and "Sctr" in p:
+            br.scatter = p.num("Sctr") / 100
         br.scatter_both_axes = bool(p.get("bothAxes", False))
         br.count = max(1, int(p.num("Cnt ", p.num("Cnt", 1))))
         br.count_jitter = p.sub("countDynamics").num("jitter") / 100
@@ -790,8 +836,11 @@ def preset_to_brush(af: AbrFile, idx: int) -> Brush:
             from ..core.imaging import round_tip
 
             img = round_tip(max(8, int(dtip.num("Dmtr", 30))), dtip.num("Hrdn", 100) / 100)
+        dual_scatter = dual.sub("scatterDynamics").num("jitter") / 100
+        if dual_scatter == 0.0 and "Sctr" in dual:
+            dual_scatter = dual.num("Sctr") / 100
         br.dual = DualTip(image=img, size_px=dtip.num("Dmtr", 30), spacing=dtip.num("Spcn", 25) / 100,
-                          scatter=dual.num("Sctr") / 100, count=max(1, int(dual.num("Cnt ", dual.num("Cnt", 1)))),
+                          scatter=dual_scatter, count=max(1, int(dual.num("Cnt ", dual.num("Cnt", 1)))),
                           mode=_BLEND_TO.get(dual.enum("BlnM"), "multiply"), name=str(dtip.get("Nm  ", "")))
 
     if p.get("Wtdg", False):
@@ -830,86 +879,131 @@ def _native_samples(af: AbrFile, ids) -> dict[str, bytes]:
     return out
 
 
-def _brvr(dyn: Dynamic, minimum_out: list) -> Desc:
-    ctrl = _PRESSURE if dyn.pressure > 0 else (_TILT if dyn.tilt > 0 else _OFF)
-    strength = dyn.pressure or dyn.tilt
-    minimum_out.append(round((1 - strength) * 100, 2) if ctrl else 0.0)
+def _brvr(dyn: Dynamic, minimum_out: list, *, store_mnm: bool = True, max_jitter: float = 100.0) -> Desc:
+    pressure = _clamp(dyn.pressure, 0.0, 1.0, 0.0)
+    tilt = _clamp(dyn.tilt, 0.0, 1.0, 0.0)
+    jitter = round(_clamp(dyn.jitter * 100.0, 0.0, max_jitter, 0.0), 2)
+    ctrl = _PRESSURE if pressure > 0 else (_TILT if tilt > 0 else _OFF)
+    strength = pressure or tilt
+    mnm = round((1.0 - strength) * 100.0, 2) if ctrl else 0.0
+    minimum_out.append(mnm)
     return (Desc("brVr").add("bVTy", "long", ctrl).add("fStp", "long", 25)
-            .add("jitter", "UntF", ("#Prc", round(dyn.jitter * 100, 2))).add("Mnm ", "UntF", ("#Prc", minimum_out[-1])))
+            .add("jitter", "UntF", ("#Prc", jitter))
+            .add("Mnm ", "UntF", ("#Prc", mnm if store_mnm else 0.0)))
 
 
-def _tool_options(br: Brush) -> Desc:
+def _tool_options(br: Brush) -> Optional[Desc]:
     # A dry mixer with no paint load cannot pick up colour or replenish paint.
     wet = br.wet
     mixer = wet.enabled and (wet.wetness > 0 or wet.load > 0)
-    tool = Desc("MixB" if mixer else "PbTl").add("flow", "long", int(round(br.flow * 100)))
+    if wet.enabled and not mixer:
+        br.warn("源笔刷的湿度和载漆量均为零，Photoshop 导出为普通画笔；原始混色设置可保存在 .brushpkg。")
+    opacity = int(round(_clamp(br.opacity * 100.0, 1.0, 100.0, 100.0)))
+    flow = int(round(_clamp(br.flow * 100.0, 1.0, 100.0, 100.0)))
+    blend_enum = _BLEND_FROM.get(br.blend_mode, "Nrml")
+    # Native Photoshop omits toolOptions for default normal paint brushes.
+    if not mixer and not br.is_eraser and blend_enum == "Nrml" and opacity == 100 and flow == 100:
+        return None
     if mixer:
-        tool.add("wetness", "doub", wet.wetness * 100)
-        tool.add("dryness", "doub", max(1.0, wet.load * 100))
-        tool.add("mix", "doub", wet.mix * 100)
+        tool = Desc("MixB").add("flow", "long", flow)
+        tool.add("wetness", "doub", _clamp(wet.wetness * 100.0, 0.0, 100.0, 0.0))
+        tool.add("dryness", "doub", _clamp(wet.load * 100.0, 1.0, 100.0, 100.0))
+        tool.add("mix", "doub", _clamp(wet.mix * 100.0, 0.0, 100.0, 0.0))
         tool.add("prVr", "Objc", _brvr(br.flow_dynamic, []))
         tool.add("wtVr", "Objc", _brvr(Dynamic(), []))
         tool.add("mxVr", "Objc", _brvr(Dynamic(), []))
-    elif wet.enabled:
-        br.warn("源笔刷的湿度和载漆量均为零，Photoshop 导出为普通画笔；原始混色设置可保存在 .brushpkg。")
-    tool.add("Md  ", "enum", ("BlnM", _BLEND_FROM.get(br.blend_mode, "Nrml")))
-    tool.add("Opct", "long", int(round(br.opacity * 100)))
-    if mixer:
-        tool.add("szVr", "Objc", _brvr(br.size_dynamic, []))
+        tool.add("Md  ", "enum", ("BlnM", blend_enum))
+        tool.add("Opct", "long", opacity)
+        tool.add("szVr", "Objc", _brvr(br.size_dynamic, [], store_mnm=False))
         tool.add("smoothing", "bool", True)
-    tool.add("usePressureOverridesSize", "bool", False)
-    tool.add("usePressureOverridesOpacity", "bool", False)
-    if mixer:
+        tool.add("usePressureOverridesSize", "bool", False)
+        tool.add("usePressureOverridesOpacity", "bool", False)
         tool.add("useLegacy", "bool", False)
         tool.add("autoFill", "bool", True)
         tool.add("autoClean", "bool", False)
         tool.add("loadSolidColorOnly", "bool", True)
         tool.add("sampleAllLayers", "bool", False)
+        return tool.add("brushPreset", "bool", True)
+    if br.is_eraser:
+        tool = Desc("ErTl").add("Opct", "long", opacity).add("flow", "long", flow)
+        tool.add("prVr", "Objc", _brvr(br.flow_dynamic, []))
+        tool.add("opVr", "Objc", _brvr(br.opacity_dynamic, []))
+        tool.add("szVr", "Objc", _brvr(br.size_dynamic, [], store_mnm=False))
+        tool.add("smoothing", "bool", True)
+        tool.add("usePressureOverridesSize", "bool", False)
+        tool.add("usePressureOverridesOpacity", "bool", False)
+        tool.add("useLegacy", "bool", False)
+        tool.add("MgcE", "bool", False)
+        tool.add("ErsB", "long", 1)
+        return tool.add("brushPreset", "bool", True)
+    tool = Desc("PbTl").add("flow", "long", flow)
+    tool.add("prVr", "Objc", _brvr(br.flow_dynamic, []))
+    tool.add("opVr", "Objc", _brvr(br.opacity_dynamic, []))
+    tool.add("Md  ", "enum", ("BlnM", blend_enum))
+    tool.add("Opct", "long", opacity)
+    tool.add("szVr", "Objc", _brvr(br.size_dynamic, [], store_mnm=False))
+    tool.add("smoothing", "bool", True)
+    tool.add("usePressureOverridesSize", "bool", False)
+    tool.add("usePressureOverridesOpacity", "bool", False)
+    tool.add("useLegacy", "bool", False)
     return tool.add("brushPreset", "bool", True)
 
 
 def brush_to_preset(br: Brush, sample_id: Optional[str], dual_id: Optional[str],
                     pattern_id: Optional[str]) -> Desc:
     tip = Desc("sampledBrush" if sample_id else "computedBrush")
-    tip.add("Dmtr", "UntF", ("#Pxl", float(br.size_px)))
+    tip.add("Dmtr", "UntF", ("#Pxl", _clamp(br.size_px, 1.0, float(_MAX_TIP_DIM), 30.0)))
     if not sample_id:
-        tip.add("Hrdn", "UntF", ("#Prc", br.hardness * 100))
-    tip.add("Angl", "UntF", ("#Ang", float(br.angle)))
-    tip.add("Rndn", "UntF", ("#Prc", br.roundness * 100))
-    tip.add("Nm  ", "TEXT", br.name)
-    tip.add("Spcn", "UntF", ("#Prc", max(1.0, br.spacing * 100)))
+        tip.add("Hrdn", "UntF", ("#Prc", _clamp(br.hardness * 100.0, 0.0, 100.0, 100.0)))
+    tip.add("Angl", "UntF", ("#Ang", _norm_angle(br.angle)))
+    tip.add("Rndn", "UntF", ("#Prc", _clamp(br.roundness * 100.0, 1.0, 100.0, 100.0)))
+    if sample_id:
+        tip.add("Nm  ", "TEXT", br.name)
+    tip.add("Spcn", "UntF", ("#Prc", _clamp(br.spacing * 100.0, 1.0, 1000.0, 25.0)))
     tip.add("Intr", "bool", True)
-    tip.add("flipX", "bool", br.flip_x)
-    tip.add("flipY", "bool", br.flip_y)
+    tip.add("flipX", "bool", bool(br.flip_x))
+    tip.add("flipY", "bool", bool(br.flip_y))
     if sample_id:
         tip.add("sampledData", "TEXT", sample_id)
 
     p = Desc("brushPreset")
     p.add("Nm  ", "TEXT", br.name)
     p.add("Brsh", "Objc", tip)
-    use_tip_dyn = br.size_dynamic.is_active() or br.angle_jitter > 0 or br.roundness_jitter > 0 or br.angle_follow_stroke
+    use_tip_dyn = (br.size_dynamic.is_active() or br.angle_jitter > 0
+                   or br.roundness_jitter > 0 or br.angle_follow_stroke)
     p.add("useTipDynamics", "bool", use_tip_dyn)
-    p.add("flipX", "bool", False).add("flipY", "bool", False).add("brushProjection", "bool", False)
-    mins: list = []
-    szvr = _brvr(br.size_dynamic, mins)
-    p.add("minimumDiameter", "UntF", ("#Prc", mins[-1]))
-    p.add("minimumRoundness", "UntF", ("#Prc", 25.0))
-    p.add("tiltScale", "UntF", ("#Prc", 200.0))
-    p.add("szVr", "Objc", szvr)
-    ang = Desc("brVr").add("bVTy", "long", _DIRECTION if br.angle_follow_stroke else _OFF).add("fStp", "long", 25)
-    ang.add("jitter", "UntF", ("#Prc", br.angle_jitter * 100)).add("Mnm ", "UntF", ("#Prc", 0.0))
-    p.add("angleDynamics", "Objc", ang)
-    rnd = Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
-    rnd.add("jitter", "UntF", ("#Prc", br.roundness_jitter * 100)).add("Mnm ", "UntF", ("#Prc", 0.0))
-    p.add("roundnessDynamics", "Objc", rnd)
+    if use_tip_dyn:
+        p.add("flipX", "bool", False).add("flipY", "bool", False).add("brushProjection", "bool", False)
+        mins: list = []
+        szvr = _brvr(br.size_dynamic, mins, store_mnm=False)
+        p.add("minimumDiameter", "UntF", ("#Prc", mins[-1]))
+        p.add("minimumRoundness", "UntF", ("#Prc", 25.0))
+        p.add("tiltScale", "UntF", ("#Prc", 200.0))
+        p.add("szVr", "Objc", szvr)
+        ang = (Desc("brVr").add("bVTy", "long", _DIRECTION if br.angle_follow_stroke else _OFF)
+               .add("fStp", "long", 25)
+               .add("jitter", "UntF", ("#Prc", round(_clamp(br.angle_jitter * 100.0, 0.0, 100.0, 0.0), 2)))
+               .add("Mnm ", "UntF", ("#Prc", 0.0)))
+        p.add("angleDynamics", "Objc", ang)
+        rnd = (Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
+               .add("jitter", "UntF", ("#Prc", round(_clamp(br.roundness_jitter * 100.0, 0.0, 100.0, 0.0), 2)))
+               .add("Mnm ", "UntF", ("#Prc", 0.0)))
+        p.add("roundnessDynamics", "Objc", rnd)
 
-    p.add("useScatter", "bool", br.scatter > 0 or br.count > 1)
-    p.add("Sctr", "UntF", ("#Prc", br.scatter * 100))
-    p.add("bothAxes", "bool", br.scatter_both_axes)
-    p.add("Cnt ", "doub", float(max(1, min(16, br.count))))
-    cnt = Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
-    cnt.add("jitter", "UntF", ("#Prc", br.count_jitter * 100)).add("Mnm ", "UntF", ("#Prc", 0.0))
-    p.add("countDynamics", "Objc", cnt)
+    scatter_pct = round(_clamp(br.scatter * 100.0, 0.0, 1000.0, 0.0), 2)
+    count_val = int(_clamp(br.count, 1.0, 16.0, 1.0))
+    count_jitter = round(_clamp(br.count_jitter * 100.0, 0.0, 100.0, 0.0), 2)
+    use_scatter = scatter_pct > 0.0 or count_val > 1 or count_jitter > 0.0
+    p.add("useScatter", "bool", use_scatter)
+    if use_scatter:
+        p.add("Cnt ", "doub", float(count_val))
+        p.add("bothAxes", "bool", bool(br.scatter_both_axes))
+        cnt = (Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
+               .add("jitter", "UntF", ("#Prc", count_jitter)).add("Mnm ", "UntF", ("#Prc", 0.0)))
+        p.add("countDynamics", "Objc", cnt)
+        sct = (Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
+               .add("jitter", "UntF", ("#Prc", scatter_pct)).add("Mnm ", "UntF", ("#Prc", 0.0)))
+        p.add("scatterDynamics", "Objc", sct)
 
     dual = Desc("dualBrush").add("useDualBrush", "bool", bool(br.dual and dual_id))
     if br.dual and dual_id:
@@ -920,56 +1014,71 @@ def brush_to_preset(br: Brush, sample_id: Optional[str], dual_id: Optional[str],
         # explicitly links both sizes.  Unlinked dual tips retain their own
         # absolute diameter.
         dual_size = br.size_px if br.dual.link_size else br.dual.size_px
-        dt = Desc("sampledBrush").add("Dmtr", "UntF", ("#Pxl", float(dual_size)))
+        dt = Desc("sampledBrush").add("Dmtr", "UntF", ("#Pxl", _clamp(dual_size, 1.0, float(_MAX_TIP_DIM), 30.0)))
         dt.add("Angl", "UntF", ("#Ang", 0.0)).add("Rndn", "UntF", ("#Prc", 100.0))
-        dt.add("Nm  ", "TEXT", br.dual.name or "Dual").add("Spcn", "UntF", ("#Prc", max(1.0, br.dual.spacing * 100)))
+        dt.add("Nm  ", "TEXT", br.dual.name or "Dual")
+        dt.add("Spcn", "UntF", ("#Prc", _clamp(br.dual.spacing * 100.0, 1.0, 1000.0, 25.0)))
         dt.add("Intr", "bool", True).add("flipX", "bool", False).add("flipY", "bool", False)
         dt.add("sampledData", "TEXT", dual_id)
         dual.add("Flip", "bool", False).add("Brsh", "Objc", dt)
         dual.add("BlnM", "enum", ("BlnM", _BLEND_FROM.get(br.dual.mode, "Mltp")))
-        dual.add("useScatter", "bool", br.dual.scatter > 0).add("Sctr", "UntF", ("#Prc", br.dual.scatter * 100))
-        dual.add("Cnt ", "doub", float(max(1, br.dual.count))).add("bothAxes", "bool", False)
+        dual.add("useScatter", "bool", True)
+        dual.add("Cnt ", "doub", float(int(_clamp(br.dual.count, 1.0, 16.0, 1.0))))
+        dual.add("bothAxes", "bool", False)
         dual.add("countDynamics", "Objc", Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
                  .add("jitter", "UntF", ("#Prc", 0.0)).add("Mnm ", "UntF", ("#Prc", 0.0)))
+        dual_scatter_pct = round(_clamp(br.dual.scatter * 100.0, 0.0, 1000.0, 0.0), 2)
         dual.add("scatterDynamics", "Objc", Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
-                 .add("jitter", "UntF", ("#Prc", 0.0)).add("Mnm ", "UntF", ("#Prc", 0.0)))
+                 .add("jitter", "UntF", ("#Prc", dual_scatter_pct)).add("Mnm ", "UntF", ("#Prc", 0.0)))
     p.add("dualBrush", "Objc", dual)
     p.add("brushGroup", "Objc", Desc("brushGroup").add("useBrushGroup", "bool", False))
 
     tx = br.texture if pattern_id else None
     p.add("useTexture", "bool", tx is not None)
     if tx is not None:
-        p.add("TxtC", "bool", tx.per_tip).add("interpretation", "bool", True)
-        p.add("textureBlendMode", "enum", ("BlnM", _BLEND_FROM.get(tx.mode, "Mltp")))
-        p.add("textureDepth", "UntF", ("#Prc", tx.depth * 100))
+        tex_blend = _BLEND_FROM.get(tx.mode, "Mltp")
+        if tex_blend not in _TEX_BLEND_MODES:
+            tex_blend = "Mltp"
+        p.add("TxtC", "bool", bool(tx.per_tip)).add("interpretation", "bool", True)
+        p.add("textureBlendMode", "enum", ("BlnM", tex_blend))
+        p.add("textureDepth", "UntF", ("#Prc", round(_clamp(tx.depth * 100.0, 0.0, 100.0, 100.0), 2)))
         tmins: list = []
-        tdd = _brvr(tx.depth_dynamic, tmins)
+        tdd = _brvr(tx.depth_dynamic, tmins, store_mnm=False)
         p.add("minimumDepth", "UntF", ("#Prc", tmins[-1]))
         p.add("textureDepthDynamics", "Objc", tdd)
         p.add("Txtr", "Objc", Desc("Ptrn").add("Nm  ", "TEXT", tx.name or "Texture").add("Idnt", "TEXT", pattern_id))
-        p.add("textureScale", "UntF", ("#Prc", tx.scale * 100))
-        p.add("InvT", "bool", tx.invert).add("protectTexture", "bool", False)
-        p.add("textureBrightness", "long", int(round(tx.brightness * 150)))
-        p.add("textureContrast", "long", int(round(tx.contrast * 100)))
+        p.add("textureScale", "UntF", ("#Prc", round(_clamp(tx.scale * 100.0, 1.0, 1000.0, 100.0), 2)))
+        p.add("InvT", "bool", bool(tx.invert)).add("protectTexture", "bool", False)
+        p.add("textureBrightness", "long", int(round(_clamp(tx.brightness * 150.0, -150.0, 150.0, 0.0))))
+        p.add("textureContrast", "long", int(round(_clamp(tx.contrast * 100.0, -50.0, 100.0, 0.0))))
 
     use_paint = br.opacity_dynamic.is_active() or br.flow_dynamic.is_active()
     p.add("usePaintDynamics", "bool", use_paint)
-    omins: list = []
-    p.add("opVr", "Objc", _brvr(br.opacity_dynamic, omins))
-    p.add("prVr", "Objc", _brvr(br.flow_dynamic, omins))
+    if use_paint:
+        p.add("prVr", "Objc", _brvr(br.flow_dynamic, []))
+        p.add("opVr", "Objc", _brvr(br.opacity_dynamic, []))
+        p.add("wtVr", "Objc", _brvr(Dynamic(), []))
+        p.add("mxVr", "Objc", _brvr(Dynamic(), []))
+
     c = br.color
-    p.add("useColorDynamics", "bool", c.has_jitter())
-    p.add("clVr", "Objc", Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
-          .add("jitter", "UntF", ("#Prc", c.fg_bg_jitter * 100)).add("Mnm ", "UntF", ("#Prc", 0.0)))
-    p.add("H   ", "UntF", ("#Prc", c.hue_jitter * 100))
-    p.add("Strt", "UntF", ("#Prc", c.saturation_jitter * 100))
-    p.add("Brgh", "UntF", ("#Prc", c.brightness_jitter * 100))
-    p.add("purity", "UntF", ("#Prc", 0.0))
-    p.add("colorDynamicsPerTip", "bool", c.per_tip)
+    use_color = c.has_jitter()
+    p.add("useColorDynamics", "bool", use_color)
+    if use_color:
+        p.add("clVr", "Objc", Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
+              .add("jitter", "UntF", ("#Prc", round(_clamp(c.fg_bg_jitter * 100.0, 0.0, 100.0, 0.0), 2)))
+              .add("Mnm ", "UntF", ("#Prc", 0.0)))
+        p.add("H   ", "UntF", ("#Prc", round(_clamp(c.hue_jitter * 100.0, 0.0, 100.0, 0.0), 2)))
+        p.add("Strt", "UntF", ("#Prc", round(_clamp(c.saturation_jitter * 100.0, 0.0, 100.0, 0.0), 2)))
+        p.add("Brgh", "UntF", ("#Prc", round(_clamp(c.brightness_jitter * 100.0, 0.0, 100.0, 0.0), 2)))
+        p.add("purity", "UntF", ("#Prc", 0.0))
+        p.add("colorDynamicsPerTip", "bool", bool(c.per_tip))
+
     p.add("Wtdg", "bool", False).add("Nose", "bool", False).add("Rpt ", "bool", False)
     p.add("useBrushSize", "bool", True).add("useBrushPose", "bool", False)
 
-    p.add("toolOptions", "Objc", _tool_options(br))
+    tool = _tool_options(br)
+    if tool is not None:
+        p.add("toolOptions", "Objc", tool)
     br.warn_extras("Photoshop")
     return p
 
@@ -1015,6 +1124,7 @@ def _phry_section(brushes: list[Brush]) -> bytes:
 def _sample_entry(img: Image.Image, uid: str) -> bytes:
     if img.mode != "L":
         img = tip_mask(img)
+    img = _resize_if_needed(img, _MAX_TIP_DIM)
     w = _Writer()
     w.pstr(uid)
     vm = _Writer()
@@ -1034,7 +1144,7 @@ def _sample_entry(img: Image.Image, uid: str) -> bytes:
 
 
 def _pattern_entry(img: Image.Image, uid: str, name: str) -> bytes:
-    img = img.convert("L")
+    img = _resize_if_needed(img.convert("L"), _MAX_PATTERN_DIM)
     w = _Writer()
     w.u32(1)
     w.u32(1)  # grayscale
@@ -1047,13 +1157,112 @@ def _pattern_entry(img: Image.Image, uid: str, name: str) -> bytes:
         vm.i32(v)
     vm.u32(24)
     vm.raw(encode_channel(img))
-    vm.raw(b"\0" * 8)
+    # Photoshop VMAL requires nch + 2 = 26 channel slots (1 written grayscale + 23 unwritten image + 2 mask slots).
+    vm.raw(b"\0" * 4 * 25)
     vmb = vm.getvalue()
     w.u32(3)
     w.u32(len(vmb))
     w.raw(vmb)
     body = w.getvalue()
     return struct.pack(">I", len(body)) + body
+
+
+def _pattern_vmal_valid(entry: bytes) -> bool:
+    """Verify a raw `patt` entry has a well-formed VMAL with exactly nch + 2 channel slots."""
+    try:
+        if len(entry) < 28:
+            return False
+        body_len = struct.unpack_from(">I", entry, 0)[0]
+        if 4 + body_len > len(entry):
+            return False
+        r = _Reader(entry, 4)
+        r.u32()  # version
+        mode = r.u32()
+        r.u16()
+        r.u16()
+        r.ustr()
+        r.pstr()
+        if mode == 2:
+            r.p += 772
+        vm_ver = r.u32()
+        vm_len = r.u32()
+        vm_start = r.p
+        vm_end = vm_start + vm_len
+        if vm_ver != 3 or vm_end > 4 + body_len:
+            return False
+        for _ in range(4):
+            r.i32()
+        nch = r.u32()
+        cp = r.p
+        slots = 0
+        while cp + 4 <= vm_end:
+            written = struct.unpack_from(">I", entry, cp)[0]
+            cp += 4
+            if written:
+                if cp + 4 > vm_end:
+                    return False
+                clen = struct.unpack_from(">I", entry, cp)[0]
+                cp += 4 + clen
+            slots += 1
+        return slots == nch + 2 and cp == vm_end
+    except Exception:
+        return False
+
+
+def _native_entry_valid(preset: Desc, raw_samples: dict[str, bytes], raw_patterns: dict[str, bytes]) -> bool:
+    """Return True only when a native v6.2 preset and its embedded resources are free of structural defects."""
+    brsh = preset.sub("Brsh")
+    if brsh.cls == "computedBrush" and "Nm  " in brsh:
+        return False
+    if brsh.cls == "sampledBrush":
+        sid = brsh.get("sampledData")
+        if not sid or sid not in raw_samples:
+            return False
+
+    if "Sctr" in preset:
+        return False
+    if preset.get("useScatter") and "scatterDynamics" not in preset:
+        return False
+    if not preset.get("useTipDynamics") and any(k in preset for k in ("szVr", "angleDynamics", "roundnessDynamics")):
+        return False
+    if not preset.get("useScatter") and any(k in preset for k in ("Cnt ", "bothAxes", "countDynamics", "scatterDynamics")):
+        return False
+
+    dual = preset.sub("dualBrush")
+    if dual.get("useDualBrush"):
+        if "Sctr" in dual:
+            return False
+        dtip = dual.sub("Brsh")
+        if dtip.cls == "sampledBrush":
+            dsid = dtip.get("sampledData")
+            if not dsid or dsid not in raw_samples:
+                return False
+
+    if preset.get("useTexture"):
+        pid = str(preset.sub("Txtr").get("Idnt", ""))
+        if not pid or pid not in raw_patterns or not _pattern_vmal_valid(raw_patterns[pid]):
+            return False
+
+    pkeys = {k for k, _, _ in preset.items}
+    if preset.get("usePaintDynamics"):
+        if not {"prVr", "opVr", "wtVr", "mxVr"} <= pkeys:
+            return False
+    elif any(k in pkeys for k in ("prVr", "opVr", "wtVr", "mxVr")):
+        return False
+
+    if not preset.get("useColorDynamics") and any(k in pkeys for k in ("clVr", "H   ", "Strt", "Brgh", "purity")):
+        return False
+
+    if "toolOptions" in preset:
+        tool = preset.sub("toolOptions")
+        tkeys = {k for k, _, _ in tool.items}
+        if tool.cls == "PbTl" and not {"flow", "Md  ", "Opct", "smoothing", "useLegacy", "brushPreset"} <= tkeys:
+            return False
+        if tool.cls == "MixB" and not {
+            "flow", "wetness", "dryness", "mix", "Md  ", "Opct", "smoothing", "useLegacy", "brushPreset"
+        } <= tkeys:
+            return False
+    return True
 
 
 def _section(key: str, payload: bytes) -> bytes:
@@ -1090,22 +1299,17 @@ def write_abr(brushes: list[Brush], out_path: Path, *, prefer_native: bool = Tru
             native_version_ok = False
         if prefer_native and native_version_ok and nat.get("abr_desc"):
             raw = nat["abr_desc"]
-            preset = read_descriptor(_Reader(raw))
-            tool = preset.sub("toolOptions")
-            # Earlier Brush Bridge releases wrote this abbreviated mixer descriptor.
-            # Repair just the tool, keeping the original descriptor and resource links.
-            if tool.cls == "MixB" and {k for k, _, _ in tool.items} == {
-                "flow", "wetness", "dryness", "mix", "Md  ", "Opct",
-                "usePressureOverridesSize", "usePressureOverridesOpacity", "brushPreset",
-            }:
-                replacement = _tool_options(br)
-                preset.items = [(k, t, replacement if k == "toolOptions" else v)
-                                for k, t, v in preset.items]
-                raw = descriptor_bytes(preset)
-            presets.append(raw)
-            samples.update(nat.get("abr_samples", {}))
-            patterns.update(nat.get("abr_patterns", {}))
-            continue
+            raw_samples = nat.get("abr_samples", {})
+            raw_patterns = nat.get("abr_patterns", {})
+            try:
+                preset = read_descriptor(_Reader(raw))
+            except Exception:
+                preset = None
+            if preset is not None and _native_entry_valid(preset, raw_samples, raw_patterns):
+                presets.append(raw)
+                samples.update(raw_samples)
+                patterns.update(raw_patterns)
+                continue
         sid = did = pid = None
         if br.tips:
             sid = str(_uuid.uuid4())
@@ -1231,7 +1435,7 @@ class AbrCodec(FormatCodec):
                 return None
             vs = str(ver)
             count = sub
-        elif ver in (6, 7, 8, 9, 10) and head[4:8] == b"8BIM":
+        elif 6 <= ver <= 12 and head[4:8] == b"8BIM":
             vs = f"{ver}.{sub}"
             count = -1
         else:

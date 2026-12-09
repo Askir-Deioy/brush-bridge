@@ -242,10 +242,10 @@ a.inline:hover { text-decoration: underline; }
 <script>
 // ==================== 站点单处配置区（改这里即可更新全站下载链接、名单与邮箱） ====================
 const SITE_CONFIG = {
-  version: "0.7.0",
+  version: "0.7.1",
   githubLatestUrl: "https://github.com/Askir-Deioy/brush-bridge/releases/latest",
-  releaseMsi: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.0-user/BrushBridge-0.7.0-User.msi",
-  releaseZip: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.0-user/BrushBridge-0.7.0-User.zip",
+  releaseMsi: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.1-user/BrushBridge-0.7.1-User.msi",
+  releaseZip: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.1-user/BrushBridge-0.7.1-User.zip",
   repository: "https://github.com/Askir-Deioy/brush-bridge",
   // 参与实机测试的感谢名单
   testers: [
@@ -261,8 +261,8 @@ const SITE_CONFIG = {
   mirrors: [
     {
       name: "国内分流 1 · 百度网盘（含 MSI 安装包 + 便携 ZIP）",
-      url: "https://pan.baidu.com/p/s/1a4mLYb4Lww2BFvICkevLcQ?pwd=w9u3",
-      note: "已附带自动提取码 w9u3，推荐国内用户直接下载"
+      url: "https://pan.baidu.com/p/s/154wZSz4Fs0T_vwZ9flP0Mw?pwd=c2ca",
+      note: "已附带自动提取码 c2ca，推荐国内用户直接下载"
     },
     { name: "国内分流 2 · 123云盘 / 蓝奏云", url: "", note: "备用免登录高速镜像（待补充）" },
     { name: "国内分流 3 · 夸克网盘", url: "", note: "备用镜像（待补充）" }
@@ -290,7 +290,7 @@ const SITE_CONFIG = {
     <div class="actions">
       <a class="btn" id="btn-msi" href="#" data-download="true" data-label="Windows 安装包 (.msi) — GitHub 主源">Windows 安装包 (.msi)</a>
       <a class="btn secondary" id="btn-zip" href="#" data-download="true" data-label="免安装便携版 (.zip) — GitHub 主源">免安装便携版 (.zip)</a>
-      <a class="btn secondary" id="btn-baidu-hero" href="#" data-download="true" data-label="国内分流 · 百度网盘（提取码 w9u3）">国内网盘下载（百度网盘）</a>
+      <a class="btn secondary" id="btn-baidu-hero" href="#" data-download="true" data-label="国内分流 · 百度网盘（提取码 c2ca）">国内网盘下载（百度网盘）</a>
       <a class="btn secondary" id="btn-latest" href="#" data-download="true" data-label="GitHub Releases 全部历史版本">GitHub Releases 主源</a>
       <a class="btn secondary" id="btn-repo" href="#" target="_blank" rel="noopener">GitHub 开源仓库</a>
     </div>
@@ -321,7 +321,7 @@ const SITE_CONFIG = {
       <tr><th>软件</th><th>读取格式</th><th>导出格式</th><th>说明</th></tr>
     </thead>
     <tbody>
-      <tr><td>Adobe Photoshop</td><td>.abr (v1/v2/v6/v10)</td><td>.abr (v6.2 兼容)</td><td>支持将新版 ABR 降级供 CSP / SAI2 / Krita 读取</td></tr>
+      <tr><td>Adobe Photoshop</td><td>.abr (v1/v2/v6/v10+)</td><td>.abr (v6.2 兼容，已适配 PS 2024)</td><td>支持将新版 ABR 降级供 CSP / SAI2 / Krita 读取，已修复纹理段与描述符兼容问题</td></tr>
       <tr><td>Clip Studio Paint (CSP)</td><td>.sut</td><td>.sut</td><td>支持多笔尖、彩色素材保留与防卡顿轻量化体检</td></tr>
       <tr><td>优动漫 PAINT</td><td>.sut</td><td>.sut</td><td>与 CSP 共用 .sut 容器，实机兼容独立记录</td></tr>
       <tr><td>Procreate</td><td>.brush / .brushset</td><td>.brushset / .brush</td><td>支持湿混与稀疏动态纹理向桌面软件近似映射</td></tr>
