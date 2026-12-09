@@ -633,35 +633,35 @@ def test_find_csp_window_process_verification_and_dual_swatch_sync(qapp, monkeyp
     from brush_bridge.gui import app as gui_app
 
     # 1. Process-verified find_csp_window ignores browser tabs with "Clip Studio Paint" in title
-    monkeypatch.setattr(csp_sync.sys, "platform", "win32")
-    windows = [101, 102, 103]
-    areas = {101: 1920 * 1080, 102: 1400 * 900, 103: 400 * 300}
-    exes = {101: "chrome.exe", 102: "clipstudiopaint.exe", 103: "clipstudiopaint.exe"}
-    titles = {101: "Clip Studio Paint Tutorial - Chrome", 102: "画布 1", 103: "色轮"}
+    if hasattr(csp_sync.ctypes, "WINFUNCTYPE"):
+        monkeypatch.setattr(csp_sync.sys, "platform", "win32")
+        windows = [101, 102, 103]
+        areas = {101: 1920 * 1080, 102: 1400 * 900, 103: 400 * 300}
+        exes = {101: "chrome.exe", 102: "clipstudiopaint.exe", 103: "clipstudiopaint.exe"}
+        titles = {101: "Clip Studio Paint Tutorial - Chrome", 102: "画布 1", 103: "色轮"}
 
-    class FakeUser32:
-        def EnumWindows(self, callback, value):
-            for hwnd in windows:
-                callback(hwnd, value)
+        class FakeUser32:
+            def EnumWindows(self, callback, value):
+                for hwnd in windows:
+                    callback(hwnd, value)
 
-        def IsWindowVisible(self, _hwnd):
-            return True
+            def IsWindowVisible(self, _hwnd):
+                return True
 
-        def IsIconic(self, _hwnd):
-            return False
+            def IsIconic(self, _hwnd):
+                return False
 
-        def GetWindowTextLengthW(self, hwnd):
-            return len(titles[hwnd])
+            def GetWindowTextLengthW(self, hwnd):
+                return len(titles[hwnd])
 
-        def GetWindowTextW(self, hwnd, buffer, _length):
-            buffer.value = titles[hwnd]
+            def GetWindowTextW(self, hwnd, buffer, _length):
+                buffer.value = titles[hwnd]
 
-    orig_windll = csp_sync.ctypes.windll
-    monkeypatch.setattr(csp_sync.ctypes, "windll", type("W", (), {"user32": FakeUser32()})())
-    monkeypatch.setattr(csp_sync, "_window_area", lambda h: areas[h])
-    monkeypatch.setattr(csp_sync, "_process_exe_basename", lambda h: exes[h])
-    assert csp_sync.find_csp_window() == 102
-    monkeypatch.setattr(csp_sync.ctypes, "windll", orig_windll)
+        with monkeypatch.context() as mp:
+            mp.setattr(csp_sync.ctypes, "windll", type("W", (), {"user32": FakeUser32()})(), raising=False)
+            mp.setattr(csp_sync, "_window_area", lambda h: areas[h])
+            mp.setattr(csp_sync, "_process_exe_basename", lambda h: exes[h])
+            assert csp_sync.find_csp_window() == 102
 
     # 2. Adjacent sub-swatch auto-discovery near main swatch
     frame = np.full((200, 200, 3), 48, dtype=np.uint8)
@@ -819,7 +819,7 @@ def test_csp_sut_lag_optimizer_and_prerelease_meta_and_about_dialog(qapp, tmp_pa
     assert "MyPaint" in site_html and "Infinite Painter" not in site_html
     assert "SITE_CONFIG" in site_html and ("严禁" in site_html or "倒卖" in site_html)
     assert "dl-modal" in site_html and "dl-agree-check" in site_html and "dl-confirm-btn" in site_html
-    assert "pan.baidu.com" in site_html and "w9u3" in site_html
+    assert "pan.baidu.com" in site_html and "pwd=c2ca" in site_html
     for tester in ("怎见青山", "红辣椒大王", "小亚", "77", "茉莉白团", "Elowen_e", "希治阁"):
         assert tester in site_html and tester in meta.TESTER_THANKS
 
