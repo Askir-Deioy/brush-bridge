@@ -6,7 +6,20 @@ ORIGINAL_AUTHOR = "CanderFlower"
 SECOND_AUTHOR = "askir"
 
 CREDITS_LINE = "原作者：CanderFlower · 二次开发与维护：askir"
-TESTER_THANKS = "特别鸣谢：所有参与跨软件实机测试、提交报错样本与改进建议的画师及测试人员。"
+TESTER_NAMES = (
+    "怎见青山",
+    "红辣椒大王",
+    "小亚",
+    "77",
+    "茉莉白团",
+    "Elowen_e",
+    "希治阁",
+)
+TESTER_THANKS = (
+    "特别鸣谢参与实机测试的画师与测试人员："
+    + "、".join(TESTER_NAMES)
+    + "，以及所有提交报错样本与改进建议的朋友。"
+)
 
 REPO_URL = "https://github.com/Askir-Deioy/brush-bridge"
 UPSTREAM_URL = "https://github.com/CanderFlower/brush-bridge"

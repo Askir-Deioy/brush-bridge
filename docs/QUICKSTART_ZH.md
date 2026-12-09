@@ -3,7 +3,7 @@
 ## 普通使用
 
 原作者：CanderFlower · 二次开发与维护：askir。本软件完全免费开源，严禁收费倒卖。
-特别鸣谢：所有参与跨软件实机测试、提交报错样本与改进建议的画师及测试人员。
+特别鸣谢测试人员：怎见青山、红辣椒大王、小亚、77、茉莉白团、Elowen_e、希治阁，以及所有参与跨软件实机测试与反馈建议的朋友。
 
 1. 从 [GitHub Releases](https://github.com/Askir-Deioy/brush-bridge/releases/latest) 下载用户版 MSI 并双击安装（安装目录根部有 `BrushBridge.exe`），或直接解压便携 ZIP 后运行根部的 `BrushBridge.exe`。
 2. **01 选择笔刷文件**：点击“+ 打开笔刷文件...”，或把 ABR、SUT、Procreate、画世界 Pro `.bru`、SAI2 工具目录或 `.brushpkg` 主存档拖进窗口。

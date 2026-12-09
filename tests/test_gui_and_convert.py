@@ -818,6 +818,10 @@ def test_csp_sut_lag_optimizer_and_prerelease_meta_and_about_dialog(qapp, tmp_pa
     site_html = (repo_root / "site" / "index.html").read_text(encoding="utf-8")
     assert "MyPaint" in site_html and "Infinite Painter" not in site_html
     assert "SITE_CONFIG" in site_html and ("严禁" in site_html or "倒卖" in site_html)
+    assert "dl-modal" in site_html and "dl-agree-check" in site_html and "dl-confirm-btn" in site_html
+    assert "pan.baidu.com" in site_html and "w9u3" in site_html
+    for tester in ("怎见青山", "红辣椒大王", "小亚", "77", "茉莉白团", "Elowen_e", "希治阁"):
+        assert tester in site_html and tester in meta.TESTER_THANKS
 
 
 

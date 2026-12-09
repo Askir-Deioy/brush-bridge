@@ -9,7 +9,7 @@
   --bg-0: #070710;
   --bg-1: #0d0d18;
   --bg-2: #101224;
-  --panel: rgba(16, 19, 36, 0.86);
+  --panel: rgba(16, 19, 36, 0.88);
   --border: rgba(145, 175, 235, 0.24);
   --border-strong: #3f78ff;
   --text: #eef2fb;
@@ -71,16 +71,16 @@ h1 {
   border-radius: 2px;
   cursor: pointer;
   font-size: 14px;
-  transition: filter 0.15s ease;
+  transition: filter 0.15s ease, opacity 0.15s ease;
 }
-.btn:hover { filter: brightness(1.12); }
+.btn:hover:not(:disabled) { filter: brightness(1.12); }
 .btn.secondary {
   background: rgba(25, 32, 58, 0.9);
   border-color: var(--border);
   color: var(--text);
 }
-.btn.disabled {
-  opacity: 0.52;
+.btn.disabled, .btn:disabled {
+  opacity: 0.45;
   cursor: not-allowed;
 }
 h2 {
@@ -121,6 +121,22 @@ th { color: var(--accent-hi); background: rgba(24, 34, 68, 0.55); }
 @media (max-width: 760px) {
   .two-col { grid-template-columns: 1fr; }
 }
+.tester-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0 16px;
+}
+.tester-pill {
+  display: inline-block;
+  padding: 4px 11px;
+  background: rgba(63, 120, 255, 0.14);
+  border: 1px solid rgba(122, 167, 255, 0.36);
+  border-radius: 2px;
+  color: #e4ecff;
+  font-size: 13px;
+  font-weight: 600;
+}
 .qr-box {
   border: 1px dashed var(--border);
   padding: 18px;
@@ -133,7 +149,7 @@ th { color: var(--accent-hi); background: rgba(24, 34, 68, 0.55); }
   align-items: center;
   justify-content: center;
 }
-.qr-box img { max-width: 180px; max-height: 180px; border-radius: 2px; }
+.qr-box img { max-width: 180px; max-height: 180px; border-radius: 2px; background: #fff; padding: 6px; }
 code {
   background: rgba(255, 255, 255, 0.06);
   padding: 2px 6px;
@@ -149,20 +165,107 @@ footer {
 }
 a.inline { color: var(--accent-hi); text-decoration: none; }
 a.inline:hover { text-decoration: underline; }
+
+/* Mandatory pre-download disclaimer modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(4, 6, 14, 0.82);
+  backdrop-filter: blur(4px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  z-index: 9999;
+}
+.modal-backdrop.open { display: flex; }
+.modal-card {
+  width: 100%;
+  max-width: 580px;
+  background: #0f1222;
+  border: 1px solid var(--border-strong);
+  border-top: 4px solid var(--accent);
+  border-radius: 2px;
+  padding: 24px 24px 20px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+.modal-title {
+  margin: 0 0 6px;
+  font-size: 19px;
+  color: #fff;
+  letter-spacing: 0.03em;
+}
+.modal-target {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--accent-hi);
+}
+.modal-rules {
+  margin: 0 0 16px;
+  padding: 14px 16px 14px 30px;
+  background: rgba(7, 9, 18, 0.85);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  color: #dce4f7;
+  font-size: 14px;
+}
+.modal-rules li { margin-bottom: 8px; }
+.modal-rules li:last-child { margin-bottom: 0; }
+.modal-rules strong { color: #fff; }
+.modal-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  background: rgba(63, 120, 255, 0.1);
+  border: 1px solid rgba(122, 167, 255, 0.35);
+  border-radius: 2px;
+  cursor: pointer;
+  font-size: 14px;
+  color: #fff;
+  user-select: none;
+}
+.modal-check input {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+}
 </style>
 <script>
-// ==================== 站点单处配置区（改这里即可更新全站下载链接与邮箱） ====================
+// ==================== 站点单处配置区（改这里即可更新全站下载链接、名单与邮箱） ====================
 const SITE_CONFIG = {
   version: "0.7.0",
   githubLatestUrl: "https://github.com/Askir-Deioy/brush-bridge/releases/latest",
   releaseMsi: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.0-user/BrushBridge-0.7.0-User.msi",
   releaseZip: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.0-user/BrushBridge-0.7.0-User.zip",
   repository: "https://github.com/Askir-Deioy/brush-bridge",
+  // 参与实机测试的感谢名单
+  testers: [
+    "怎见青山",
+    "红辣椒大王",
+    "小亚",
+    "77",
+    "茉莉白团",
+    "Elowen_e",
+    "希治阁"
+  ],
   // 国内网盘分流：把空字符串 "" 换成实际分享链接后，按钮会自动激活可点！
   mirrors: [
-    { name: "国内分流 1 · 123云盘 / 蓝奏云（免登录高速）", url: "", note: "推荐国内画师首选直连下载" },
-    { name: "国内分流 2 · 夸克网盘", url: "", note: "备用高速镜像（含便携 ZIP 与 MSI）" },
-    { name: "国内分流 3 · 百度网盘", url: "", note: "长期归档镜像" }
+    {
+      name: "国内分流 1 · 百度网盘（含 MSI 安装包 + 便携 ZIP）",
+      url: "https://pan.baidu.com/p/s/1a4mLYb4Lww2BFvICkevLcQ?pwd=w9u3",
+      note: "已附带自动提取码 w9u3，推荐国内用户直接下载"
+    },
+    { name: "国内分流 2 · 123云盘 / 蓝奏云", url: "", note: "备用免登录高速镜像（待补充）" },
+    { name: "国内分流 3 · 夸克网盘", url: "", note: "备用镜像（待补充）" }
   ],
   // 专用问题反馈邮箱
   feedbackEmail: "brushbridge@outlook.com",
@@ -175,21 +278,25 @@ const SITE_CONFIG = {
 <body>
 <main>
   <section class="hero">
-    <div class="anti-resale">完全免费开源（MIT） · 严禁闲鱼 / 淘宝等任何平台收费倒卖</div>
+    <div class="anti-resale">完全免费开源（MIT） · 纯本地运行 · 严禁闲鱼 / 淘宝等任何平台收费倒卖</div>
     <h1>BRUSH BRIDGE</h1>
     <p class="sub">
       面向画师的跨软件笔刷转换器与绘画辅助工具 &nbsp;|&nbsp;
       当前版本 <span class="ver-tag" id="ver"></span>
     </p>
+    <p class="sub" style="font-size:13px; margin-top:6px;">
+      点击下方任意下载入口将弹出「下载前使用须知」，勾选确认后即可开始下载。
+    </p>
     <div class="actions">
-      <a class="btn" id="btn-msi" href="#">Windows 安装包 (.msi)</a>
-      <a class="btn secondary" id="btn-zip" href="#">免安装便携版 (.zip)</a>
-      <a class="btn secondary" id="btn-latest" href="#" target="_blank" rel="noopener">GitHub Releases 主源</a>
+      <a class="btn" id="btn-msi" href="#" data-download="true" data-label="Windows 安装包 (.msi) — GitHub 主源">Windows 安装包 (.msi)</a>
+      <a class="btn secondary" id="btn-zip" href="#" data-download="true" data-label="免安装便携版 (.zip) — GitHub 主源">免安装便携版 (.zip)</a>
+      <a class="btn secondary" id="btn-baidu-hero" href="#" data-download="true" data-label="国内分流 · 百度网盘（提取码 w9u3）">国内网盘下载（百度网盘）</a>
+      <a class="btn secondary" id="btn-latest" href="#" data-download="true" data-label="GitHub Releases 全部历史版本">GitHub Releases 主源</a>
       <a class="btn secondary" id="btn-repo" href="#" target="_blank" rel="noopener">GitHub 开源仓库</a>
     </div>
   </section>
 
-  <h2>01 // 国内高速网盘分流</h2>
+  <h2>01 // 国内网盘分流</h2>
   <section class="grid" id="mirror-grid"></section>
 
   <h2>02 // 核心能力</h2>
@@ -226,39 +333,64 @@ const SITE_CONFIG = {
     </tbody>
   </table>
 
-  <h2>04 // 作者署名、问题反馈与自愿赞助</h2>
+  <h2>04 // 作者署名、测试鸣谢、问题反馈与自愿赞助</h2>
   <section class="two-col">
     <div class="card">
-      <h3>制作人员与问题反馈</h3>
-      <p style="color: var(--text); margin-bottom: 8px;"><strong>原作者：CanderFlower · 二次开发与维护：askir</strong></p>
-      <p style="margin-bottom: 14px;">特别鸣谢：所有参与跨软件实机测试、提交报错样本与改进建议的画师及测试人员。</p>
+      <h3>制作人员与特别鸣谢</h3>
+      <p style="color: var(--text); margin-bottom: 6px;"><strong>原作者：CanderFlower · 二次开发与维护：askir</strong></p>
+      <p style="margin-bottom: 6px;">本项目非本人从零一手构建，基于上游开源项目二次开发并持续维护。特别鸣谢以下参与实机测试、提交报错样本与改进建议的老大与画师：</p>
+      <div class="tester-list" id="tester-list"></div>
       <p style="margin-bottom: 10px;">
-        常规 Bug 建议优先提交 <a class="inline" id="issue-link" href="#" target="_blank" rel="noopener">GitHub Issues</a>；
-        涉及个人购买的付费/私密商业笔刷报错样本，可连同生成的 <code>.report.json</code> 发送至反馈邮箱（仅作兼容性修复排查，绝不公开入库）：
+        <strong>遇到笔刷无法正常使用或有明显异常？</strong>请保留导出目录中生成的 <code>.report.json</code> 并提交反馈单：
+        常规问题请提交 <a class="inline" id="issue-link" href="#" target="_blank" rel="noopener">GitHub Issues 反馈单</a>；
+        若涉及个人购买的付费/私密商业笔刷样本，请发邮件至下方专用反馈邮箱（仅用于兼容修复排查，绝不公开外泄）：
       </p>
       <div class="actions" style="margin-top: 12px;">
         <code id="email-text" style="padding: 8px 12px; font-size: 14px;"></code>
         <button class="btn secondary" id="copy-email-btn" type="button">复制反馈邮箱</button>
+        <a class="btn secondary" id="feedback-btn" href="#" target="_blank" rel="noopener">提交 GitHub 反馈单</a>
       </div>
     </div>
     <div class="card">
       <h3>自愿赞助支持</h3>
       <p style="margin-bottom: 12px;">本软件永久免费开源，无任何功能限制；赞助纯属自愿，仅用于支持后续维护开发。</p>
       <div class="qr-box" id="qr-container">
-        <img id="qr-img" alt="赞助二维码" style="display:none;">
-        <span id="qr-placeholder">赞助码准备中（将 sponsor_qr.png 放入站点目录即可自动显示）</span>
+        <img id="qr-img" alt="爱发电赞助二维码" style="display:none;">
+        <span id="qr-placeholder">赞助码加载中…</span>
       </div>
       <div class="actions" id="sponsor-link-row" style="display:none; margin-top: 10px;">
-        <a class="btn secondary" id="sponsor-link-btn" href="#" target="_blank" rel="noopener">前往赞助主页</a>
+        <a class="btn secondary" id="sponsor-link-btn" href="#" target="_blank" rel="noopener">前往爱发电赞助主页</a>
       </div>
     </div>
   </section>
 
   <footer>
     <p><strong>开源许可声明：</strong>Brush Bridge 基于 MIT License 发布（Copyright © 2026 CanderFlower and Brush Bridge contributors; Modifications Copyright © 2026 askir）。Windows 发行包内动态链接的 PySide6-Essentials / Qt 6 遵循 LGPL-3.0-only（<code>--onedir</code> 分发保留用户替换 Qt 动态库的权利），Pillow 遵循 HPND，NumPy 遵循 BSD-3-Clause，Python 遵循 PSF-2.0，PyInstaller 适用 GPL-2.0 Bootloader Exception。</p>
-    <p><strong>免责与商标声明：</strong>本软件按“现状（AS IS）”提供，操作前请务必备份原笔刷与绘画软件配置；跨引擎转换属于近似映射，不承诺笔触逐像素一致。Adobe、Photoshop、CELSYS、CLIP STUDIO PAINT、优动漫、Savage Interactive、Procreate、SYSTEMAX、PaintTool SAI、Krita、GIMP、MyPaint、画世界 Pro 等商标归各自权利人所有，本项目与上述官方无任何隶属或授权关系。</p>
+    <p><strong>免责与商标声明：</strong>本软件全本地运行、全开源、按“现状（AS IS）”免费提供，操作前请务必备份原笔刷与绘画软件配置；不同绘画软件底层逻辑不同，跨软件转换的核心期望为可正常使用，不承诺与原软件笔触逐像素一致。Adobe、Photoshop、CELSYS、CLIP STUDIO PAINT、优动漫、Savage Interactive、Procreate、SYSTEMAX、PaintTool SAI、Krita、GIMP、MyPaint、画世界 Pro 等商标归各自权利人所有，本项目与上述官方无任何隶属或授权关系。</p>
   </footer>
 </main>
+
+<!-- Mandatory Pre-Download Confirmation Modal -->
+<div class="modal-backdrop" id="dl-modal" role="dialog" aria-modal="true" aria-labelledby="dl-modal-title">
+  <div class="modal-card">
+    <h3 class="modal-title" id="dl-modal-title">下载前使用须知确认</h3>
+    <p class="modal-target" id="dl-modal-target">准备前往下载</p>
+    <ol class="modal-rules">
+      <li><strong>全本地运行、全开源：</strong>本工具全部笔刷解析与转换均在您本机离线运行，不会上传您的任何笔刷文件；软件完全免费开源（MIT），严禁任何收费倒卖。</li>
+      <li><strong>非本人从零一手构建：</strong>本项目基于原作者 <code>CanderFlower</code> 的开源项目由 <code>askir</code> 进行二次开发与维护，完整保留上游开源协议与署名。</li>
+      <li><strong>跨软件效果预期：</strong>由于不同绘画软件底层笔刷引擎、压感曲线与混色逻辑存在本质差异，<strong>转换后的合理预期为「可正常导入并正常绘制使用」</strong>，无法保证每支笔刷与原软件手感完全一致；转换或安装前请务必备份原文件。</li>
+      <li><strong>异常请提交反馈单：</strong>如转换后出现<strong>无法导入、无法涂出，或笔刷图案/动态有明显异常</strong>，请保留随结果生成的 <code>.report.json</code> 并提交 <a class="inline" id="modal-issue-link" href="#" target="_blank" rel="noopener">GitHub 反馈单</a> 或发邮件至 <code id="modal-email"></code> 协助排查。</li>
+    </ol>
+    <label class="modal-check" for="dl-agree-check">
+      <input type="checkbox" id="dl-agree-check">
+      <span>我已阅读并理解以上说明（全本地开源、二次开发、跨软件以可正常使用为预期，异常将提交反馈单）</span>
+    </label>
+    <div class="modal-actions">
+      <button class="btn secondary" id="dl-cancel-btn" type="button">取消</button>
+      <button class="btn" id="dl-confirm-btn" type="button" disabled>确认并继续下载</button>
+    </div>
+  </div>
+</div>
 
 <script>
 document.getElementById("ver").textContent = "v" + SITE_CONFIG.version;
@@ -267,6 +399,26 @@ document.getElementById("btn-zip").href = SITE_CONFIG.releaseZip;
 document.getElementById("btn-latest").href = SITE_CONFIG.githubLatestUrl;
 document.getElementById("btn-repo").href = SITE_CONFIG.repository;
 document.getElementById("issue-link").href = SITE_CONFIG.repository + "/issues";
+document.getElementById("feedback-btn").href = SITE_CONFIG.repository + "/issues/new";
+document.getElementById("modal-issue-link").href = SITE_CONFIG.repository + "/issues";
+document.getElementById("modal-email").textContent = SITE_CONFIG.feedbackEmail;
+
+// Hero quick Baidu button
+const heroBaidu = document.getElementById("btn-baidu-hero");
+if (SITE_CONFIG.mirrors[0] && SITE_CONFIG.mirrors[0].url) {
+  heroBaidu.href = SITE_CONFIG.mirrors[0].url;
+} else {
+  heroBaidu.style.display = "none";
+}
+
+// Tester credit pills
+const testerList = document.getElementById("tester-list");
+(SITE_CONFIG.testers || []).forEach((name) => {
+  const span = document.createElement("span");
+  span.className = "tester-pill";
+  span.textContent = name;
+  testerList.appendChild(span);
+});
 
 const emailText = document.getElementById("email-text");
 emailText.textContent = SITE_CONFIG.feedbackEmail;
@@ -284,10 +436,71 @@ SITE_CONFIG.mirrors.forEach((m) => {
   card.className = "card";
   const ready = Boolean(m.url && !m.url.startsWith("TODO"));
   const btnHtml = ready
-    ? `<a class="btn secondary" style="margin-top:12px;" href="${m.url}" target="_blank" rel="noopener">前往下载</a>`
-    : `<span class="btn secondary disabled" style="margin-top:12px;">链接准备中（暂请走 GitHub 主源）</span>`;
+    ? `<a class="btn secondary" style="margin-top:12px;" href="${m.url}" data-download="true" data-label="${m.name}">前往下载</a>`
+    : `<span class="btn secondary disabled" style="margin-top:12px;">链接准备中（暂请走百度网盘或 GitHub）</span>`;
   card.innerHTML = `<h3>${m.name}</h3><p>${m.note || ""}</p>${btnHtml}`;
   mirrorGrid.appendChild(card);
+});
+
+// Mandatory confirmation modal before ANY download
+const modal = document.getElementById("dl-modal");
+const modalTarget = document.getElementById("dl-modal-target");
+const agreeCheck = document.getElementById("dl-agree-check");
+const confirmBtn = document.getElementById("dl-confirm-btn");
+const cancelBtn = document.getElementById("dl-cancel-btn");
+let pendingHref = "";
+let pendingIsDirectFile = false;
+
+function openDownloadModal(href, label) {
+  pendingHref = href;
+  pendingIsDirectFile = /\.(msi|zip)$/i.test(href);
+  modalTarget.textContent = "目标下载源：" + (label || href);
+  agreeCheck.checked = false;
+  confirmBtn.disabled = true;
+  modal.classList.add("open");
+}
+
+function closeDownloadModal() {
+  modal.classList.remove("open");
+  pendingHref = "";
+}
+
+document.addEventListener("click", (ev) => {
+  const link = ev.target.closest('a[data-download="true"]');
+  if (!link) return;
+  const href = link.getAttribute("href");
+  if (!href || href === "#") return;
+  ev.preventDefault();
+  openDownloadModal(href, link.getAttribute("data-label") || link.textContent.trim());
+});
+
+agreeCheck.addEventListener("change", () => {
+  confirmBtn.disabled = !agreeCheck.checked;
+});
+
+cancelBtn.addEventListener("click", closeDownloadModal);
+modal.addEventListener("click", (ev) => {
+  if (ev.target === modal) closeDownloadModal();
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && modal.classList.contains("open")) closeDownloadModal();
+});
+
+confirmBtn.addEventListener("click", () => {
+  if (!agreeCheck.checked || !pendingHref) return;
+  const targetUrl = pendingHref;
+  const isFile = pendingIsDirectFile;
+  closeDownloadModal();
+  if (isFile) {
+    const a = document.createElement("a");
+    a.href = targetUrl;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } else {
+    window.open(targetUrl, "_blank", "noopener");
+  }
 });
 
 if (SITE_CONFIG.sponsorQr) {

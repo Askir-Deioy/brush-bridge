@@ -7,7 +7,7 @@
 - **主程序开源许可证**：MIT License
   - `Copyright (c) 2026 CanderFlower and Brush Bridge contributors`
   - `Modifications Copyright (c) 2026 askir (Askir-Deioy)`
-- **特别鸣谢**：所有参与跨软件实机测试、提交报错样本与改进建议的画师及测试人员。
+- **特别鸣谢**：参与跨软件实机测试、提交报错样本与改进建议的画师及测试人员——怎见青山、红辣椒大王、小亚、77、茉莉白团、Elowen_e、希治阁，以及所有提供反馈的朋友。
 
 ---
 
