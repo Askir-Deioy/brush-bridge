@@ -62,6 +62,14 @@ from ..core.convert import DetectedApp, OpenedFile
 from ..core.model import BrushRef
 from ..core.plugin import FileInfo, app as plugin_app, codecs, load_plugins
 from ..core.system import export_dir, open_in_explorer, safe_filename
+from ..core.updater import (
+    UpdateInfo,
+    check_for_updates,
+    set_auto_check,
+    set_skipped_version,
+    should_auto_check,
+    skipped_version,
+)
 from .brush_grid import (THUMB, BrushGridView, BrushListModel, GroupTree, PixmapCache, ThumbnailLoader,
                          pil_to_qimage)
 from . import theme
@@ -818,6 +826,9 @@ class UtilityPage(QWidget):
         browse = QPushButton("浏览...")
         browse.clicked.connect(self._browse_exe)
         path_row.addWidget(browse)
+        detect = QPushButton("自动检测")
+        detect.clicked.connect(self._detect_sai2)
+        path_row.addWidget(detect)
         load = QPushButton("读取本地笔刷")
         load.clicked.connect(self._load_sai2)
         path_row.addWidget(load)
@@ -871,20 +882,40 @@ class UtilityPage(QWidget):
         self.brush_views.addWidget(self.brushes)
         library_body.addWidget(list_panel, 1)
 
-        action_row = QHBoxLayout()
+        group_row = QHBoxLayout()
         group_label = QLabel("安装工具组")
+        self.group_combo = QComboBox()
+        self.group_combo.addItems(["导入笔刷", "基本"])
+        self.group_combo.setMinimumWidth(110)
+        self.group_combo.currentTextChanged.connect(self._pick_group_preset)
         self.group_name = QLineEdit("导入笔刷")
+        self.group_name.setPlaceholderText("输入已有工具组名或新建分组名")
         group_label.setBuddy(self.group_name)
-        action_row.addWidget(group_label)
-        action_row.addWidget(self.group_name, 1)
-        self.install_button = QPushButton("安装选中笔刷")
-        self.install_button.clicked.connect(self._install_selected)
-        self.install_button.setEnabled(False)
-        action_row.addWidget(self.install_button)
+        group_row.addWidget(group_label)
+        group_row.addWidget(self.group_combo)
+        group_row.addWidget(self.group_name, 1)
+        library_body.addLayout(group_row)
+
+        action_row = QHBoxLayout()
+        self.import_folder_button = QPushButton("导入笔刷包(文件夹)…")
+        self.import_folder_button.setToolTip("选择 Brush Bridge 导出的 SAI2 笔刷文件夹（如「妈妈勾线笔」），关闭 SAI2 后一键导入工具与素材")
+        self.import_folder_button.clicked.connect(self._import_external_folder)
+        self.import_folder_button.setEnabled(False)
+        action_row.addWidget(self.import_folder_button)
+        self.import_files_button = QPushButton("导入笔刷文件…")
+        self.import_files_button.setToolTip("直接选择 .saitdat / .bmp 或 .sut / .abr / .brushset / .bru 等笔刷文件安装到 SAI2")
+        self.import_files_button.clicked.connect(self._import_external_files)
+        self.import_files_button.setEnabled(False)
+        action_row.addWidget(self.import_files_button)
         self.export_button = QPushButton("导出选中笔刷…")
         self.export_button.clicked.connect(self._export_selected)
         self.export_button.setEnabled(False)
         action_row.addWidget(self.export_button)
+        self.install_button = QPushButton("复制到目标组")
+        self.install_button.setToolTip("将上方列表中选中的本地 SAI2 素材/笔刷安装到目标工具组")
+        self.install_button.clicked.connect(self._install_selected)
+        self.install_button.setEnabled(False)
+        action_row.addWidget(self.install_button)
         library_body.addLayout(action_row)
 
         self.csp_optimize_card = CspBrushOptimizeCard(self)
@@ -914,6 +945,18 @@ class UtilityPage(QWidget):
         dialog.raise_()
         dialog.activateWindow()
 
+    def _pick_group_preset(self, text: str):
+        if text.strip():
+            self.group_name.setText(text.strip())
+
+    def _detect_sai2(self):
+        found = plugin_app("sai2").detect()
+        if not found or not found[0].exe:
+            self.status.setText("未自动检测到 sai2.exe，请点击「浏览...」手动选择。")
+            return
+        self.exe_path.setText(str(found[0].exe))
+        self._load_sai2()
+
     def _browse_exe(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择 SAI2.exe", self.exe_path.text() or str(Path.home()), "SAI2 (sai2.exe)")
         if path:
@@ -928,22 +971,41 @@ class UtilityPage(QWidget):
         self.brush_views.setCurrentIndex(0)
         self.install_button.setEnabled(False)
         self.export_button.setEnabled(False)
+        self.import_folder_button.setEnabled(False)
+        self.import_files_button.setEnabled(False)
         self.status.setToolTip("")
         if self.install is None:
             self.status.setText("找不到可用的 sai2.exe。")
             return
         self.settings.setValue("sai2/exe", str(path))
+        self.import_folder_button.setEnabled(True)
+        self.import_files_button.setEnabled(True)
+        adapter = plugin_app("sai2")
         try:
-            self.refs = plugin_app("sai2").list_brushes(self.install)
+            self.refs = adapter.list_brushes(self.install)
+            groups = adapter.list_groups(self.install) if hasattr(adapter, "list_groups") else []
         except Exception as exc:
             self.status.setText(f"读取 SAI2 设置失败：{exc}")
             return
+        cur_group = self.group_name.text().strip() or "导入笔刷"
+        choices = []
+        for g in ["导入笔刷", *groups]:
+            if g and g not in choices:
+                choices.append(g)
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        self.group_combo.addItems(choices)
+        if cur_group in choices:
+            self.group_combo.setCurrentText(cur_group)
+        self.group_combo.blockSignals(False)
         for ref in self.refs:
-            item = QListWidgetItem(ref.name)
+            short_group = ref.group.split(" / ")[-1] if ref.group else ""
+            label = f"[{short_group}] {ref.name}" if short_group else ref.name
+            item = QListWidgetItem(label)
             item.setData(Qt.UserRole, ref)
-            item.setToolTip(ref.detail or ref.group or ref.name)
+            item.setToolTip(f"{ref.group}\n{ref.detail}" if ref.group else (ref.detail or ref.name))
             self.brushes.addItem(item)
-        self.status.setText(f"{self.install.label} · 本地笔刷 {len(self.refs)} 支")
+        self.status.setText(f"{self.install.label} · 本地笔刷 {len(self.refs)} 支（关闭 SAI2 后可一键导入）")
         self.status.setToolTip(str(self.install.data_dir))
         enabled = bool(self.refs)
         if enabled:
@@ -951,6 +1013,58 @@ class UtilityPage(QWidget):
             self.brushes.setCurrentRow(0)
         self.install_button.setEnabled(enabled)
         self.export_button.setEnabled(enabled)
+
+    def _import_external_folder(self):
+        if self.install is None:
+            return
+        start_dir = str(export_dir("导出")) if export_dir("导出").is_dir() else str(Path.home() / "Downloads")
+        folder = QFileDialog.getExistingDirectory(self, "选择导出的 SAI2 笔刷包文件夹", start_dir)
+        if not folder:
+            return
+        self._import_sai2_paths([Path(folder)])
+
+    def _import_external_files(self):
+        if self.install is None:
+            return
+        exts = " ".join(f"*{e}" for c in codecs() for e in c.extensions)
+        start_dir = str(export_dir("导出")) if export_dir("导出").is_dir() else str(Path.home() / "Downloads")
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择要导入 SAI2 的笔刷文件", start_dir,
+            f"笔刷文件 ({exts});;SAI2 工具与素材 (*.saitdat *.bmp *.ini);;所有文件 (*)",
+        )
+        if not files:
+            return
+        self._import_sai2_paths([Path(p) for p in files])
+
+    def _import_sai2_paths(self, paths: list[Path]):
+        if not paths or self.install is None:
+            return
+        group = self.group_name.text().strip() or "导入笔刷"
+        self.win.busy("正在导入笔刷到 SAI2…")
+        self.import_folder_button.setEnabled(False)
+        self.import_files_button.setEnabled(False)
+        self.install_button.setEnabled(False)
+
+        def work():
+            return plugin_app("sai2").install_files(self.install, paths, group_name=group)
+
+        def done(result):
+            self.win.idle()
+            self.import_folder_button.setEnabled(True)
+            self.import_files_button.setEnabled(True)
+            self.install_button.setEnabled(bool(self.refs))
+            if result.ok:
+                self._load_sai2()
+                result_dialog(self, True, result.message, result.files)
+            elif result.needs_app_closed:
+                QMessageBox.information(self, "请先关闭 SAI2", result.message)
+            else:
+                QMessageBox.warning(self, "SAI2 导入失败", result.message)
+
+        run_bg(work, done, lambda msg: (self.win.idle(), self.import_folder_button.setEnabled(True),
+                                        self.import_files_button.setEnabled(True),
+                                        self.install_button.setEnabled(bool(self.refs)),
+                                        QMessageBox.warning(self, "SAI2 导入失败", msg)))
 
     def _selected_ref(self) -> Optional[BrushRef]:
         item = self.brushes.currentItem()
@@ -972,6 +1086,7 @@ class UtilityPage(QWidget):
             self.win.idle()
             self.install_button.setEnabled(True)
             if result.ok:
+                self._load_sai2()
                 result_dialog(self, True, result.message, result.files)
             else:
                 QMessageBox.warning(self, "SAI2 安装失败", result.message)
@@ -1106,13 +1221,135 @@ class CspBrushOptimizeCard(QFrame):
         self.status.setText(f"已导出 {len(outputs)} 支轻量化副本至 {folder}：" + "；".join(outputs[:4]))
 
 
+class UpdateNoticeDialog(QDialog):
+    """Dismissible release announcement & update prompt."""
+
+    def __init__(
+        self,
+        info: UpdateInfo,
+        current_version: str = __version__,
+        settings: Optional[QSettings] = None,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.info = info
+        self.current_version = current_version
+        self.settings = settings or QSettings("BrushBridge", "BrushBridge")
+        self.setWindowTitle(f"发现新版本 Brush Bridge v{info.version}")
+        self.resize(560, 400)
+        self.setStyleSheet(
+            f"""
+            QDialog {{ background: {theme.SURFACE}; color: {theme.TEXT}; }}
+            QLabel {{ color: {theme.TEXT}; background: transparent; }}
+            QTextBrowser {{
+                background: {theme.BG_0};
+                color: {theme.TEXT};
+                border: 1px solid {theme.STARDUST};
+                border-radius: 2px;
+                padding: 10px;
+            }}
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(10)
+
+        heading = QLabel(f"发现可用更新 // v{info.version}")
+        heading.setStyleSheet(f"font-size: 18px; font-weight: 800; color: {theme.TEXT};")
+        root.addWidget(heading)
+
+        meta_parts = [f"当前版本：v{current_version}", f"最新版本：v{info.version}"]
+        if info.date:
+            meta_parts.append(f"发布日期：{info.date}")
+        sub = QLabel("  ·  ".join(meta_parts))
+        sub.setStyleSheet(f"font-size: 12px; color: {theme.ACCENT_SOFT}; font-weight: 700;")
+        root.addWidget(sub)
+
+        self.announcement = QTextBrowser()
+        self.announcement.setReadOnly(True)
+        self.announcement.setPlainText(info.announcement_text())
+        root.addWidget(self.announcement, 1)
+
+        hint = QLabel("提示：如需关闭或重新开启启动更新提醒，可随时在右上角「关于 / 反馈与赞助」中切换。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+        root.addWidget(hint)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        self.disable_btn = QPushButton("不再提醒")
+        self.disable_btn.setToolTip("关闭启动时自动检查更新（后续可在「关于 / 反馈与赞助」中重新开启）")
+        self.disable_btn.clicked.connect(self._disable_updates)
+        btn_row.addWidget(self.disable_btn)
+
+        self.skip_btn = QPushButton("跳过此版本")
+        self.skip_btn.setToolTip("仅忽略当前推送的版本，待下次发布更新版本时再提示")
+        self.skip_btn.clicked.connect(self._skip_version)
+        btn_row.addWidget(self.skip_btn)
+
+        btn_row.addStretch(1)
+
+        self.later_btn = QPushButton("稍后再说")
+        self.later_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.later_btn)
+
+        self.mirror_btn: Optional[QPushButton] = None
+        if info.mirror_url:
+            self.mirror_btn = QPushButton("国内网盘分流")
+            self.mirror_btn.setToolTip(info.mirror_label or info.mirror_url)
+            self.mirror_btn.clicked.connect(self._open_mirror)
+            btn_row.addWidget(self.mirror_btn)
+
+        self.update_btn = QPushButton("前往官网更新")
+        self.update_btn.setObjectName("primary")
+        self.update_btn.clicked.connect(self._open_website)
+        btn_row.addWidget(self.update_btn)
+
+        root.addLayout(btn_row)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        theme.apply_dark_title_bar(self)
+
+    def _open_website(self) -> None:
+        url = self.info.website_url or self.info.release_url or app_meta.WEBSITE_URL
+        QDesktopServices.openUrl(QUrl(url))
+        self.accept()
+
+    def _open_mirror(self) -> None:
+        if self.info.mirror_url:
+            QDesktopServices.openUrl(QUrl(self.info.mirror_url))
+        self.accept()
+
+    def _skip_version(self) -> None:
+        set_skipped_version(self.settings, self.info.version)
+        self.reject()
+
+    def _disable_updates(self) -> None:
+        set_auto_check(self.settings, False)
+        self.reject()
+
+
 class AboutSponsorDialog(QDialog):
     """Constructivist About, Credits, Feedback Email, Disclaimer & Voluntary Sponsor dialog."""
 
-    def __init__(self, version: str = __version__, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        version: str = __version__,
+        parent: Optional[QWidget] = None,
+        *,
+        settings: Optional[QSettings] = None,
+        update_checker: Optional[Callable[[], Optional[UpdateInfo]]] = None,
+    ) -> None:
         super().__init__(parent)
+        self._version = version
+        self.settings = settings or QSettings("BrushBridge", "BrushBridge")
+        self._update_checker = update_checker
+        self._update_dialog: Optional[UpdateNoticeDialog] = None
         self.setWindowTitle(f"关于 Brush Bridge {version} · 反馈与开源声明")
-        self.resize(680, 620)
+        self.resize(680, 660)
         self.setStyleSheet(
             f"""
             QDialog {{ background: {theme.SURFACE}; color: {theme.TEXT}; }}
@@ -1173,6 +1410,21 @@ class AboutSponsorDialog(QDialog):
         self.upstream_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(app_meta.UPSTREAM_URL)))
         actions.addWidget(self.upstream_btn)
         root.addLayout(actions)
+
+        update_row = QHBoxLayout()
+        update_row.setSpacing(8)
+        self.auto_update_check = QCheckBox("启动时自动检查更新并推送公告")
+        self.auto_update_check.setChecked(should_auto_check(self.settings))
+        self.auto_update_check.toggled.connect(self._toggle_auto_update)
+        update_row.addWidget(self.auto_update_check)
+        update_row.addStretch(1)
+        self.update_status = QLabel("")
+        self.update_status.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 12px;")
+        update_row.addWidget(self.update_status)
+        self.check_update_btn = QPushButton("立即检查更新")
+        self.check_update_btn.clicked.connect(self._check_updates_now)
+        update_row.addWidget(self.check_update_btn)
+        root.addLayout(update_row)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1244,6 +1496,41 @@ class AboutSponsorDialog(QDialog):
     def _copy_email(self) -> None:
         QApplication.clipboard().setText(app_meta.FEEDBACK_EMAIL)
         self.copy_email_btn.setText("已复制")
+
+    def _toggle_auto_update(self, checked: bool) -> None:
+        set_auto_check(self.settings, checked)
+        self.update_status.setText("已开启启动更新推送" if checked else "已关闭启动更新推送")
+
+    def _check_updates_now(self) -> None:
+        self.check_update_btn.setEnabled(False)
+        self.update_status.setText("正在检查更新…")
+        checker = self._update_checker or (lambda: check_for_updates(self._version))
+
+        def done(info: Optional[UpdateInfo]) -> None:
+            try:
+                self.check_update_btn.setEnabled(True)
+                if info is None:
+                    self.update_status.setText(f"当前已是最新版本 (v{self._version})")
+                    return
+                self.update_status.setText(f"发现新版本 v{info.version}")
+                dlg = UpdateNoticeDialog(info, self._version, self.settings, self)
+                dlg.finished.connect(
+                    lambda *_: self.auto_update_check.setChecked(should_auto_check(self.settings))
+                )
+                self._update_dialog = dlg
+                dlg.open()
+            except RuntimeError:
+                return
+
+        def fail(msg: str) -> None:
+            try:
+                self.check_update_btn.setEnabled(True)
+                first_line = (msg or "").splitlines()[0] if msg else "网络不可达"
+                self.update_status.setText(f"检查失败：{first_line}")
+            except RuntimeError:
+                return
+
+        run_bg(checker, done, fail)
 
 
 
@@ -2735,6 +3022,9 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
         self.detected: list[DetectedApp] = []
+        self.settings = QSettings("BrushBridge", "BrushBridge")
+        self._update_dialog: Optional[UpdateNoticeDialog] = None
+        self._update_checker: Optional[Callable[[], Optional[UpdateInfo]]] = None
         self._dark_titlebar = False
         self._last_mouse_pos: Optional[QPointF] = None
         self._last_mouse_move_time = 0.0
@@ -2815,9 +3105,31 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"就绪 · 拖入笔刷文件即可开始转换 | {app_meta.CREDITS_LINE} · 免费开源 | v{__version__}"
         )
+        if not theme.is_offscreen() and "PYTEST_CURRENT_TEST" not in os.environ:
+            QTimer.singleShot(1500, self._maybe_check_updates)
+
+    def _maybe_check_updates(self) -> None:
+        if not should_auto_check(self.settings):
+            return
+        checker = self._update_checker or (lambda: check_for_updates(__version__))
+        run_bg(checker, self._on_auto_update_result, lambda _err: None)
+
+    def _on_auto_update_result(self, info: Optional[UpdateInfo]) -> None:
+        if info is None:
+            return
+        try:
+            if skipped_version(self.settings) == info.version:
+                return
+            if self._update_dialog is not None and self._update_dialog.isVisible():
+                return
+            dlg = UpdateNoticeDialog(info, __version__, self.settings, self)
+            self._update_dialog = dlg
+            dlg.open()
+        except RuntimeError:
+            return
 
     def open_about_dialog(self) -> AboutSponsorDialog:
-        dlg = AboutSponsorDialog(__version__, self)
+        dlg = AboutSponsorDialog(__version__, self, settings=self.settings, update_checker=self._update_checker)
         dlg.open()
         self._about_dialog = dlg
         return dlg

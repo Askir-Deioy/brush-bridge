@@ -157,7 +157,8 @@ def register_codec(cls):
     @wraps(original_read)
     def read_preserved(self, path):
         from .storage import seal_source
-        return [seal_source(b) for b in original_read(self, path)]
+        cache: dict[str, bytes | None] = {}
+        return [seal_source(b, snapshot_cache=cache) for b in original_read(self, path)]
     cls.read = read_preserved
     if cls.can_write and cls.id != "brushpkg":
         original_write = cls.write

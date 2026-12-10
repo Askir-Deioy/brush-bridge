@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from ..core.model import Brush, BrushRef
-from ..core.plugin import AppAdapter, AppInstall, InstallResult, register_app
+from ..core.plugin import AppAdapter, AppInstall, InstallResult, codec, register_app, sniff
 from ..core.system import IS_WINDOWS, file_version, find_programs
 from ..formats import sai2 as fmt
 
@@ -150,6 +150,15 @@ class Sai2Adapter(AppAdapter):
             return []
         return fmt.list_settings(Path(inst.data_dir))
 
+    def list_groups(self, inst: AppInstall) -> list[str]:
+        """Return existing SAI2 normal-layer tool group tab names in tab order."""
+        if not inst.data_dir:
+            return []
+        cat_dir = Path(inst.data_dir) / "custool" / "nrm"
+        if not cat_dir.is_dir():
+            return []
+        return [name for _gid, name, _slots in fmt.tool_groups(cat_dir) if name]
+
     def install(self, inst: AppInstall, brushes: list[Brush], **options) -> InstallResult:
         if not brushes:
             return InstallResult(False, "没有要安装的笔刷。")
@@ -195,7 +204,12 @@ class Sai2Adapter(AppAdapter):
             lines.append(f"已在 SAI2 普通工具面板的工具组「{group}」里添加了 {len(res.tools)} 个自定义工具：{names}。"
                          f"在工具面板上方的工具组标签里切换到「{group}」即可看到。")
         if res.existing:
-            names = "、".join(n for _i, n in res.existing[:8]) + ("等" if len(res.existing) > 8 else "")
+            existing_groups = fmt.tool_group_names(cat_dir) if cat_dir.is_dir() else {}
+            labels = []
+            for tid_num, bname in res.existing[:8]:
+                g = existing_groups.get(tid_num, "")
+                labels.append(f"{bname}（已在「{g}」组）" if g else bname)
+            names = "、".join(labels) + ("等" if len(res.existing) > 8 else "")
             lines.append(f"这些工具之前已经安装过，没有重复添加：{names}。")
         by_kind: dict[str, list[str]] = {}
         for kind, name in res.assets:
@@ -236,24 +250,48 @@ class Sai2Adapter(AppAdapter):
         return InstallResult(True, "\n".join(lines), files=files, needs_app_closed=blocked,
                              backup=backups[0] if backups else None)
 
-    def install_files(self, inst: AppInstall, files: list[Path]) -> InstallResult:
-        """Install a package written by the SAI2 codec, or loose .saitdat / shape BMP(+INI) files."""
+    def install_files(self, inst: AppInstall, files: list[Path], **options) -> InstallResult:
+        """Install a SAI2 package folder, .saitdat, shape BMP(+INI), or any supported brush file."""
         brushes: list[Brush] = []
         loose: list[Path] = []
+        errors: list[str] = []
         for f in map(Path, files):
             if f.is_dir():
-                brushes += fmt.read_settings(f, categories=("nrm",))
+                found = fmt.read_settings(f, categories=("nrm",))
+                if found:
+                    brushes += found
+                else:
+                    # Also allow selecting a parent folder containing exported SAI2 sub-packages.
+                    for sub in sorted(f.iterdir()):
+                        if sub.is_dir() and fmt.is_settings_root(sub):
+                            brushes += fmt.read_settings(sub, categories=("nrm",))
+                        elif sub.is_file() and sub.suffix.lower() == ".saitdat":
+                            b = fmt.brush_from_tool(sub)
+                            if b:
+                                brushes.append(b)
+                        elif sub.is_file() and sub.suffix.lower() == ".bmp":
+                            loose.append(sub)
             elif f.suffix.lower() == ".saitdat":
                 b = fmt.brush_from_tool(f)
                 if b:
                     brushes.append(b)
             elif f.suffix.lower() == ".bmp":
                 loose.append(f)
+            elif f.suffix.lower() == ".ini" and f.with_suffix(".bmp").is_file():
+                loose.append(f.with_suffix(".bmp"))
+            elif f.is_file():
+                info = sniff(f)
+                if info is not None and info.format_id != "sai2":
+                    try:
+                        brushes += codec(info.format_id).read(f)
+                    except Exception as exc:
+                        errors.append(f"{f.name}：{exc}")
         used = {(a.kind, a.name) for b in brushes for a in b.source.native.get("sai2_assets", {}).values()}
         for f in loose:
             kind = fmt.asset_kind_of(f)
             if kind and (kind, f.stem) not in used:
                 brushes.append(fmt.brush_from_asset(f, kind))
         if not brushes:
-            return InstallResult(False, "这些文件里没有可以安装到 SAI2 的笔刷。")
-        return self.install(inst, brushes)
+            detail = ("\n" + "\n".join(errors)) if errors else ""
+            return InstallResult(False, f"这些文件里没有可以安装到 SAI2 的笔刷。{detail}")
+        return self.install(inst, brushes, **options)

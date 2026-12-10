@@ -242,10 +242,10 @@ a.inline:hover { text-decoration: underline; }
 <script>
 // ==================== 站点单处配置区（改这里即可更新全站下载链接、名单与邮箱） ====================
 const SITE_CONFIG = {
-  version: "0.7.1",
+  version: "0.7.2",
   githubLatestUrl: "https://github.com/Askir-Deioy/brush-bridge/releases/latest",
-  releaseMsi: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.1-user/BrushBridge-0.7.1-User.msi",
-  releaseZip: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.1-user/BrushBridge-0.7.1-User.zip",
+  releaseMsi: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.2-user/BrushBridge-0.7.2-User.msi",
+  releaseZip: "https://github.com/Askir-Deioy/brush-bridge/releases/download/v0.7.2-user/BrushBridge-0.7.2-User.zip",
   repository: "https://github.com/Askir-Deioy/brush-bridge",
   // 参与实机测试的感谢名单
   testers: [
@@ -260,9 +260,9 @@ const SITE_CONFIG = {
   // 国内网盘分流：把空字符串 "" 换成实际分享链接后，按钮会自动激活可点！
   mirrors: [
     {
-      name: "国内分流 1 · 百度网盘（含 MSI 安装包 + 便携 ZIP）",
+      name: "国内分流 1 · 百度网盘（主力便携 ZIP + MSI）",
       url: "https://pan.baidu.com/p/s/154wZSz4Fs0T_vwZ9flP0Mw?pwd=c2ca",
-      note: "已附带自动提取码 c2ca，推荐国内用户直接下载"
+      note: "已附带自动提取码 c2ca，推荐国内用户优先下载便携版 (.zip) 解压即用"
     },
     { name: "国内分流 2 · 123云盘 / 蓝奏云", url: "", note: "备用免登录高速镜像（待补充）" },
     { name: "国内分流 3 · 夸克网盘", url: "", note: "备用镜像（待补充）" }
@@ -288,16 +288,31 @@ const SITE_CONFIG = {
       点击下方任意下载入口将弹出「下载前使用须知」，勾选确认后即可开始下载。
     </p>
     <div class="actions">
-      <a class="btn" id="btn-msi" href="#" data-download="true" data-label="Windows 安装包 (.msi) — GitHub 主源">Windows 安装包 (.msi)</a>
-      <a class="btn secondary" id="btn-zip" href="#" data-download="true" data-label="免安装便携版 (.zip) — GitHub 主源">免安装便携版 (.zip)</a>
-      <a class="btn secondary" id="btn-baidu-hero" href="#" data-download="true" data-label="国内分流 · 百度网盘（提取码 c2ca）">国内网盘下载（百度网盘）</a>
+      <a class="btn" id="btn-zip" href="#" data-download="true" data-label="免安装便携版 (.zip) — GitHub 主源（推荐）">免安装便携版 (.zip · 推荐)</a>
+      <a class="btn secondary" id="btn-baidu-hero" href="#" data-download="true" data-label="国内分流 · 百度网盘（含便携 ZIP 与 MSI，提取码 c2ca）">国内网盘下载（百度网盘）</a>
+      <a class="btn secondary" id="btn-msi" href="#" data-download="true" data-label="Windows 安装包 (.msi) — GitHub 主源">Windows 安装包 (.msi)</a>
       <a class="btn secondary" id="btn-latest" href="#" data-download="true" data-label="GitHub Releases 全部历史版本">GitHub Releases 主源</a>
       <a class="btn secondary" id="btn-repo" href="#" target="_blank" rel="noopener">GitHub 开源仓库</a>
     </div>
   </section>
 
-  <h2>01 // 国内网盘分流</h2>
+  <h2>01 // 国内网盘分流与 Windows 防护提示说明</h2>
   <section class="grid" id="mirror-grid"></section>
+  <section class="card" style="margin-top:14px; border-left: 3px solid var(--accent);">
+    <h3>Windows 提示「已保护你的电脑」或拦截 .msi 安装怎么办？</h3>
+    <p style="margin-bottom:8px;">
+      Brush Bridge 为完全免费开源软件，目前尚未购买高额商业 EV 代码签名证书，Windows Defender SmartScreen 可能会对从网络下载的未签名 <code>.msi</code> 安装包弹出拦截提示，属于正常现象。
+    </p>
+    <p style="margin-bottom:6px;">
+      <strong style="color:var(--text);">推荐方案 · 使用免安装便携版（.zip）：</strong>解压到任意文件夹（如 <code>D:\BrushBridge\</code>）后直接双击 <code>BrushBridge.exe</code> 即可使用，不写系统目录也无需管理员权限；首次运行若弹出蓝框提示，点击「<strong>更多信息</strong>」→「<strong>仍要运行</strong>」即可。
+    </p>
+    <p style="margin-bottom:6px;">
+      <strong style="color:var(--text);">使用 .msi 安装包时：</strong>若系统阻止安装，请先右键 <code>.msi</code> 文件 →「<strong>属性</strong>」→ 勾选底部「<strong>解除锁定</strong>」→ 点击「确定」后再双击安装（若仍弹窗，点「更多信息」→「仍要运行」）。
+    </p>
+    <p>
+      <strong style="color:var(--text);">开源可验证：</strong>所有源码均公开在 GitHub，每次发布均附带 <code>SHA256SUMS.txt</code>，下载后可在 PowerShell 运行 <code>Get-FileHash 文件名 -Algorithm SHA256</code> 核对文件完整性。
+    </p>
+  </section>
 
   <h2>02 // 核心能力</h2>
   <section class="grid">
@@ -325,8 +340,8 @@ const SITE_CONFIG = {
       <tr><td>Clip Studio Paint (CSP)</td><td>.sut</td><td>.sut</td><td>支持多笔尖、彩色素材保留与防卡顿轻量化体检</td></tr>
       <tr><td>优动漫 PAINT</td><td>.sut</td><td>.sut</td><td>与 CSP 共用 .sut 容器，实机兼容独立记录</td></tr>
       <tr><td>Procreate</td><td>.brush / .brushset</td><td>.brushset / .brush</td><td>支持湿混与稀疏动态纹理向桌面软件近似映射</td></tr>
-      <tr><td>PaintTool SAI Ver.2</td><td>工具目录 / .saitdat / .bmp</td><td>SAI2 工具与素材目录</td><td>附带安装说明，或通过便捷工具一键备份安装</td></tr>
-      <tr><td>画世界 Pro</td><td>.bru</td><td>.bru</td><td>支持移动端导入导出及 v8 参数型基础笔刷</td></tr>
+      <tr><td>PaintTool SAI Ver.2</td><td>工具目录 / .saitdat / .bmp</td><td>SAI2 工具与素材目录</td><td>关闭 SAI2 后可通过「03 便捷工具 → 导入笔刷包(文件夹)…」一键备份安装至指定分组</td></tr>
+      <tr><td>画世界 Pro</td><td>.bru</td><td>.bru</td><td>支持移动端导入导出及 v8 内置/自制 PNG 素材笔刷</td></tr>
       <tr><td>Krita</td><td>.bundle / .kpp</td><td>.bundle / .kpp</td><td>兼容 Krita 4 / Krita 5 资源包与涂抹引擎预设</td></tr>
       <tr><td>GIMP</td><td>.gbr / .gih / .vbr</td><td>.gbr / .gih / .vbr</td><td>支持单笔尖与多笔尖管道笔刷</td></tr>
       <tr><td>MyPaint</td><td>.myb</td><td>.myb (+ _prev.png)</td><td>兼容 MyPaint 1.1+ / GIMP / Krita MyPaint 引擎</td></tr>

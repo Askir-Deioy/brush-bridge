@@ -255,6 +255,10 @@ def variant_to_brush(v: dict, node: dict, resolve: ImageResolver, name: str = ""
         b.scatter_both_axes = True
         b.count = max(1, int(_num(v.get("BrushSprayDensity"), 1)))
         b.count_jitter = _dyn(v.get("BrushSprayDensityEffector")).jitter
+        if not b.size_dynamic.is_active():
+            spray_size_dyn = _dyn(v.get("BrushSpraySizeEffector"))
+            if spray_size_dyn.is_active():
+                b.size_dynamic = spray_size_dyn
         srot = int(v.get("BrushRotationEffectorInSpray") or ROT_BASE)
         if srot & ROT_RANDOM:
             b.angle_jitter = _clamp(_num(v.get("BrushRotationRandomInSpray"), 100) / 100)
@@ -463,11 +467,27 @@ def brush_columns(b: Brush) -> dict[str, object]:
         "BrushUseOut": int(b.taper_end > 0),
         "BrushOutLength": round(b.taper_end * 100, 2) if b.taper_end > 0 else 20.0,
         "BrushOutLengthUnit": 0,
-        "BrushUseWaterColor": int(b.wet.enabled),
-        "BrushMixColor": int(round(_clamp(b.wet.load) * 100)),
-        "BrushMixAlpha": int(round((1 - _clamp(b.wet.wetness)) * 100)),
-        "BrushMixColorExtension": int(round(_clamp(b.wet.color_stretch) * 100)),
     }
+    if spray:
+        # In CSP spray mode, BrushSizeEffector only scales the scatter radius;
+        # particle tip size dynamics (pressure/jitter) are driven by BrushSpraySizeEffector.
+        c["BrushSpraySizeEffector"] = _enc(b.size_dynamic)
+    wet_active = bool(b.wet.enabled and (
+        b.wet.load < 0.995 or b.wet.wetness >= 0.01 or b.wet.color_stretch >= 0.01 or b.wet.mix >= 0.01
+    ))
+    mix_load = _clamp(b.wet.load)
+    mix_stretch = _clamp(b.wet.color_stretch)
+    if wet_active and b.source.format == "procreate":
+        if mix_stretch < 0.01 and b.wet.mix >= 0.01:
+            mix_stretch = _clamp(b.wet.mix)
+        if b.wet.wetness < 0.01 and mix_load >= 0.995 and b.wet.mix >= 0.01:
+            mix_load = max(0.25, 1.0 - 0.5 * _clamp(b.wet.mix))
+    c.update({
+        "BrushUseWaterColor": int(wet_active),
+        "BrushMixColor": int(round(mix_load * 100)),
+        "BrushMixAlpha": int(round((1 - _clamp(b.wet.wetness)) * 100)),
+        "BrushMixColorExtension": int(round(mix_stretch * 100)),
+    })
     if b.taper_start or b.taper_end:
         c["BrushInOutTarget"] = S.in_out_target(_clamp(b.taper_size), _clamp(b.taper_opacity))
     col = b.color
@@ -524,7 +544,10 @@ def brush_columns(b: Brush) -> dict[str, object]:
         c.update(_texture_columns(b.texture))
     d = b.dual
     if d is not None:
-        dspray, darea, dparticle, dint = spray_layout(max(1.0, d.size_px), d.spacing, d.scatter, d.count)
+        # Procreate combined brushes link both tip sizes to the primary brush and
+        # ignore Sub01's stale paintSize (which can be 5x-30x larger/smaller).
+        dual_size = b.size_px if (d.link_size and b.source.format == "procreate") else d.size_px
+        dspray, darea, dparticle, dint = spray_layout(max(1.0, dual_size), d.spacing, d.scatter, d.count)
         angle = round(d.angle % 360, 2)
         drot = ROT_BASE | (ROT_DIRECTION if d.angle_follow_stroke else 0) | (ROT_RANDOM if d.angle_jitter > 0 else 0)
         random_scale = round(_clamp(d.angle_jitter) * 100) if d.angle_jitter > 0 else 100
@@ -768,7 +791,7 @@ class CspCodec(FormatCodec):
         return files
 
 
-def build_variant(b: Brush) -> tuple[dict, list[tuple[str, str]], list[dict], dict]:
+def build_variant(b: Brush, *, tool_version: Optional[str] = None) -> tuple[dict, list[tuple[str, str]], list[dict], dict]:
     """Return (variant row, variant column DDL, material rows, native info) for a brush."""
     nat = (b.source.native or {}).get("csp") if b.source else None
     if nat and nat.get("variant"):
@@ -819,7 +842,7 @@ def build_variant(b: Brush) -> tuple[dict, list[tuple[str, str]], list[dict], di
         refs = []
         for i, im in enumerate(images):
             name = f"{b.name} {label}" + (f" {i + 1}" if len(images) > 1 else "")
-            m = build_material(im, name, kind)
+            m = build_material(im, name, kind, tool_version=tool_version)
             refs.append(m.ref())
             generated.append(m.material_row())
         return encode_material_refs(refs)
@@ -860,16 +883,25 @@ def _default_cols() -> list[tuple[str, str]]:
     return [("VariantID", "INTEGER")] + [(n, t) for n, t, _ in S.VARIANT_COLUMNS]
 
 
+def _material_tool_version(manager_version: int) -> str:
+    if manager_version <= 138:
+        return "1.13.0"
+    if manager_version <= 144:
+        return "2.0.0"
+    return "5.1.2"
+
+
 def write_sut(b: Brush, dst: Path, version: Optional[int] = None, target_version: str = "") -> Path:
     """Write ``b`` as a one-sub-tool .sut. ``target_version`` (a CSP release such as "1.13" or "5.1")
     caps the file version and drops parameters that release does not know."""
-    row, cols, mats, nat = build_variant(b)
-    node_uuid = S.new_uuid()
-    mgr_old = nat.get("manager") or {}
+    nat_pre = (b.source.native or {}).get("csp") if b.source else None
+    mgr_old = (nat_pre or {}).get("manager") or {}
     ver = int(version or mgr_old.get("Version") or S.DEFAULT_WRITE_VERSION)
     cap = S.manager_version_for(target_version) if target_version else None
     if cap is not None and not version:
         ver = min(ver, cap)
+    row, cols, mats, nat = build_variant(b, tool_version=_material_tool_version(ver))
+    node_uuid = S.new_uuid()
     kept = S.columns_for(ver, cols)
     if len(kept) != len(cols):
         dropped = {c for c, _ in cols} - {c for c, _ in kept}

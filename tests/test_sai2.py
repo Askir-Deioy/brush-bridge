@@ -461,3 +461,31 @@ def test_real_settings_copy(tmp_path, monkeypatch):
     assert res.ok
     assert [r.name for r in ad.list_brushes(_inst(copy)) if r.group.endswith("导入笔刷")][:5] == \
         ["测试散布", "测试形状", "湿画笔", "圆头", "橡皮"]
+
+
+def test_standalone_export_group_and_install_into_existing_group_and_sut(settings, tmp_path, monkeypatch):
+    ad = app("sai2")
+    monkeypatch.setattr(ad, "is_running", lambda inst: False)
+    inst = _inst(settings)
+    assert ad.list_groups(inst) == ["基本"]
+
+    # Standalone exported SAI2 package must not show a synthetic "自定义工具 / 普通" group
+    pkg_dir = tmp_path / "妈妈勾线笔"
+    codec("sai2").write([Brush(name="妈妈勾线笔", size_px=12, hardness=1.0)], pkg_dir)
+    pkg_refs = codec("sai2").list_refs(pkg_dir)
+    assert len(pkg_refs) == 1 and pkg_refs[0].group == ""
+
+    # Installing exported package into an existing SAI2 group ("基本") places it directly in that tab
+    res = ad.install_files(inst, [pkg_dir], group_name="基本")
+    assert res.ok and "基本" in res.message
+    basic_names = [r.name for r in ad.list_brushes(inst) if r.group.endswith(" / 基本")]
+    assert "妈妈勾线笔" in basic_names
+
+    # Direct import of a non-SAI2 .sut file via install_files converts and installs cleanly
+    sut_path = codec("csp").write([Brush(name="直导CSP勾线", size_px=10, hardness=1.0)], tmp_path / "direct.sut")[0]
+    res2 = ad.install_files(inst, [sut_path], group_name="测试分组")
+    assert res2.ok and "测试分组" in res2.message
+    assert "测试分组" in ad.list_groups(inst)
+    custom_names = [r.name for r in ad.list_brushes(inst) if r.group.endswith(" / 测试分组")]
+    assert "直导CSP勾线" in custom_names
+

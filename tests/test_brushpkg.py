@@ -269,3 +269,54 @@ def test_colour_assets_preserve_pixels_and_alpha(tmp_path):
     b = Brush("彩色原图", tips=[im])
     reopened = read_package(write_package([b], tmp_path / "colour.brushpkg"))[0]
     assert reopened.tips[0].mode == "RGBA" and reopened.tips[0].tobytes() == im.tobytes()
+
+
+def test_large_source_file_over_256mib_converts_without_error(tmp_path, monkeypatch):
+    """Source files larger than 256 MiB must read & convert without hitting a snapshot cap."""
+    from brush_bridge.core import storage
+
+    src = tmp_path / "huge_pack.abr"
+    codec("abr").write([controls()[2]], src)
+    orig_stat = Path.stat
+
+    class _HugeStat:
+        def __init__(self, real):
+            self._real = real
+            self.st_size = 300 * 1024 * 1024  # 300 MiB (> 256 MiB)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    # Simulate a >256 MiB source file during seal_source without creating 300 MiB on disk
+    def fake_stat(self, *args, **kwargs):
+        real = orig_stat(self, *args, **kwargs)
+        if self == src:
+            return _HugeStat(real)
+        return real
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    # Also ensure read_bytes() is NEVER called on huge source files during seal_source
+    orig_read_bytes = Path.read_bytes
+
+    def guarded_read_bytes(self):
+        if self == src:
+            raise AssertionError("seal_source must not read >MAX_SNAPSHOT_BYTES file into RAM")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+
+    brushes = codec("abr").read(src)
+    assert len(brushes) == 1
+    assert brushes[0].source.fingerprint
+    assert brushes[0].source.snapshots == {}
+
+    # Converting to CSP .sut AND to .brushpkg must both succeed cleanly
+    res_sut = convert.export_detailed(brushes, "csp", tmp_path / "out.sut")
+    assert res_sut.ok, res_sut.entries
+    res_pkg = convert.export_detailed(brushes, "brushpkg", tmp_path / "out.brushpkg")
+    assert res_pkg.ok, res_pkg.entries
+    reopened = read_package(res_pkg.files[0])
+    assert len(reopened) == 1 and reopened[0].name == brushes[0].name
+    assert reopened[0].tips and reopened[0].tips[0].size == brushes[0].tips[0].size
+    assert storage.MAX_SNAPSHOT_BYTES <= 256 * 1024 * 1024
+

@@ -33,7 +33,7 @@ PAGE_SIZE = 4096
 FIRST_CHUNK = 5120  # CSP splits the database after page 1 + 1 KiB of page 2
 MAX_SIDE = 4096
 THUMB_SIDE = 300
-TOOL_VERSION = "5.1.2"
+TOOL_VERSION = "2.0.0"
 
 KIND_TIP = "tip"
 KIND_TEXTURE = "texture"
@@ -245,10 +245,11 @@ def _esc(s: str) -> str:
 _XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n'
 
 
-def catalog_xml(name: str, cat_uuid: str, item_uuid: str, ids: dict[str, str], when: _dt.datetime) -> str:
+def catalog_xml(name: str, cat_uuid: str, item_uuid: str, ids: dict[str, str], when: _dt.datetime,
+                tool_version: str | None = None) -> str:
     d = when.strftime("%Y/%m/%d %H:%M:%S")
     m = 'modify_description="0" modify_info="0" modify_name="0" modify_thumbnail="0"'
-    tool = f'<tool company="celsys" name="paint" version="{TOOL_VERSION}"/>'
+    tool = f'<tool company="celsys" name="paint" version="{tool_version or TOOL_VERSION}"/>'
     n = _esc(name)
     return (_XML_HEAD + "<archive>\n\n  <version>2.0.8</version>\n\n"
             f'  <catalog {m} uuid="{cat_uuid}">\n    <type>material</type>\n    <readonly>0</readonly>\n'
@@ -363,7 +364,7 @@ class GeneratedMaterial:
 
 
 def build_material(image: Image.Image, name: str, kind: str = KIND_TIP, split: bool = True,
-                   when: _dt.datetime | None = None) -> GeneratedMaterial:
+                   when: _dt.datetime | None = None, tool_version: str | None = None) -> GeneratedMaterial:
     """Create a CSP image material (as embedded in a .sut) from a neutral tip / texture image."""
     texture = kind == KIND_TEXTURE
     when = when or _dt.datetime.now()
@@ -372,7 +373,7 @@ def build_material(image: Image.Image, name: str, kind: str = KIND_TIP, split: b
     cat_uuid, item_uuid = new_uuid(), new_uuid()
     ids = {"data": new_uuid(), "ice": new_uuid(), "thumb": new_uuid()}
     members = [
-        ("catalog.zip", _zip_c2f("catalog.xml", catalog_xml(name, cat_uuid, item_uuid, ids, when))),
+        ("catalog.zip", _zip_c2f("catalog.xml", catalog_xml(name, cat_uuid, item_uuid, ids, when, tool_version))),
         ("info.zip", _zip_c2f("info.xml", info_xml(item_uuid))),
         ("data/material_0.layer", c2f_wrap(db, FIRST_CHUNK if split else None)),
         ("thumbnail/thumbnail.png", thumbnail_png(ink)),

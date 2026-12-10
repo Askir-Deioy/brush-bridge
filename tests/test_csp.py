@@ -518,3 +518,68 @@ def test_direct_install_into_copy(tmp_path, monkeypatch):
     assert res2.ok
     names = [r.name for r in adapter.list_brushes(inst) if r.group.endswith(" / brush-bridge")]
     assert names[-1] == "第二支" and len(names) == 4
+
+
+def test_procreate_to_csp_spray_effector_linked_dual_wet_and_catalog_version(tmp_path):
+    import io
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from brush_bridge.core.model import BrushSource
+    from brush_bridge.formats.csp_binary import EFF_PRESSURE, EFF_RANDOM, decode_effector
+
+    tip = Image.new("L", (32, 32), 0)
+    tip.paste(255, (6, 6, 26, 26))
+
+    # 1. Procreate sprayed + linked dual brush with stale Sub01 paintSize (280 px vs 12 px primary)
+    pc_brush = Brush(
+        name="海怪钢笔测试",
+        size_px=12.0,
+        spacing=0.05,
+        scatter=0.25,
+        tips=[tip],
+        size_dynamic=Dynamic(pressure=0.8, jitter=0.2),
+        dual=DualTip(image=tip, size_px=280.0, spacing=0.1, link_size=True, mode="color_burn"),
+        wet=WetMix(enabled=True, load=1.0, wetness=0.0, mix=0.002, color_stretch=0.0),
+        source=BrushSource(app="procreate", format="procreate"),
+    )
+    out = CspCodec().write([pc_brush], tmp_path / "pc_pen.sut")[0]
+    v = _variant(out)
+    assert v["BrushUseSpray"] == 1
+    sp_eff = decode_effector(v["BrushSpraySizeEffector"])
+    assert sp_eff is not None and (sp_eff.enabled & EFF_PRESSURE) and (sp_eff.enabled & EFF_RANDOM)
+    assert v["DualSize"] == pytest.approx(12.0, abs=0.1)
+    assert v["BrushUseWaterColor"] == 0
+
+    # Verify catalog.xml uses CSP 2.0.0 tool version for default Manager.Version 139
+    con = sqlite3.connect(out)
+    try:
+        (fd,) = con.execute("SELECT FileData FROM MaterialFile LIMIT 1").fetchone()
+    finally:
+        con.close()
+    members = material_members(fd)
+    with zipfile.ZipFile(io.BytesIO(members["catalog.zip"])) as zf:
+        tool_ver = ET.fromstring(zf.read("catalog.xml")).find(".//tool").attrib["version"]
+    assert tool_ver == "2.0.0"
+
+    # 2. Procreate pull-mixing brush maps mix to active CSP watercolor stretch & load
+    wet_pc = Brush(
+        name="细沙过渡",
+        size_px=40.0,
+        tips=[tip],
+        wet=WetMix(enabled=True, load=1.0, wetness=0.0, mix=0.58, color_stretch=0.0),
+        source=BrushSource(app="procreate", format="procreate"),
+    )
+    out_wet = CspCodec().write([wet_pc], tmp_path / "pc_wet.sut", target_version="1.13")[0]
+    vw = _variant(out_wet)
+    assert vw["BrushUseWaterColor"] == 1
+    assert vw["BrushMixColorExtension"] == 58
+    assert vw["BrushMixColor"] < 100
+    con = sqlite3.connect(out_wet)
+    try:
+        (fd2,) = con.execute("SELECT FileData FROM MaterialFile LIMIT 1").fetchone()
+    finally:
+        con.close()
+    with zipfile.ZipFile(io.BytesIO(material_members(fd2)["catalog.zip"])) as zf:
+        tool_ver_1x = ET.fromstring(zf.read("catalog.xml")).find(".//tool").attrib["version"]
+    assert tool_ver_1x == "1.13.0"
+

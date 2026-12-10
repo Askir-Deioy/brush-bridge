@@ -739,7 +739,7 @@ def test_csp_sut_lag_optimizer_and_prerelease_meta_and_about_dialog(qapp, tmp_pa
     from brush_bridge.formats.csp_optimize import analyze_sut, optimize_sut_file
     from brush_bridge.gui.app import AboutSponsorDialog, MainWindow
 
-    assert __version__ == "0.7.1"
+    assert __version__ == "0.7.2"
 
     # 1. Create a heavy synthetic .sut with 1200x1200 tip, 1024x1024 texture & dual tip, dense spacing, watercolor border & mixing
     big_tip = Image.new("L", (1200, 1200), 220)
@@ -822,6 +822,118 @@ def test_csp_sut_lag_optimizer_and_prerelease_meta_and_about_dialog(qapp, tmp_pa
     assert "pan.baidu.com" in site_html and "pwd=c2ca" in site_html
     for tester in ("怎见青山", "红辣椒大王", "小亚", "77", "茉莉白团", "Elowen_e", "希治阁"):
         assert tester in site_html and tester in meta.TESTER_THANKS
+    assert "解除锁定" in site_html and "免安装便携版" in site_html
+
+
+def test_updater_manifest_fallback_and_gui_dialogs(qapp, tmp_path):
+    import io
+    import json
+    from pathlib import Path
+    from urllib.error import URLError
+    from PySide6.QtCore import QSettings
+
+    from brush_bridge.core import updater
+    from brush_bridge.gui.app import AboutSponsorDialog, MainWindow, UpdateNoticeDialog
+
+    # 1. Version comparison
+    assert updater.parse_version("v0.7.2-user") == (0, 7, 2)
+    assert updater.is_newer_version("0.7.2", "0.7.1")
+    assert not updater.is_newer_version("0.7.1", "0.7.1")
+    assert not updater.is_newer_version("0.7.0", "0.7.1")
+
+    # 2. Website manifest parsing (including real site/update.json)
+    repo_root = Path(__file__).resolve().parents[1]
+    site_manifest = json.loads((repo_root / "site" / "update.json").read_text(encoding="utf-8"))
+    parsed_site = updater.parse_manifest_payload(site_manifest)
+    assert parsed_site is not None and updater.parse_version(parsed_site.version) >= (0, 7, 1)
+
+    class _FakeResp:
+        def __init__(self, payload: dict):
+            self._buf = io.BytesIO(json.dumps(payload).encode("utf-8"))
+
+        def read(self):
+            return self._buf.read()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    # 3. Primary manifest fetch
+    manifest_payload = {
+        "version": "0.7.2",
+        "date": "2026-12-10",
+        "title": "Brush Bridge v0.7.2 更新公告",
+        "highlights": ["修复画世界 v8 自制素材", "修复 SAI2 导出导入"],
+        "notes": "推荐国内用户走网盘分流。",
+        "website_url": "https://brush.fallencinder.online/",
+        "mirror_url": "https://pan.baidu.com/example",
+    }
+    info = updater.check_for_updates(
+        "0.7.1",
+        opener=lambda req, timeout=5.0: _FakeResp(manifest_payload),
+    )
+    assert info is not None and info.version == "0.7.2" and info.source == "manifest"
+    assert "修复画世界 v8 自制素材" in info.announcement_text()
+
+    # 4. GitHub Releases API fallback when website manifest fails
+    def fallback_opener(req, timeout=5.0):
+        if "update.json" in req.full_url:
+            raise URLError("offline")
+        return _FakeResp({
+            "tag_name": "v0.7.3-user",
+            "name": "v0.7.3 Release",
+            "published_at": "2026-12-12T00:00:00Z",
+            "body": "Fallback release notes",
+            "html_url": "https://github.com/Askir-Deioy/brush-bridge/releases/tag/v0.7.3-user",
+        })
+
+    fb = updater.check_for_updates("0.7.1", opener=fallback_opener)
+    assert fb is not None and fb.version == "0.7.3" and fb.source == "github"
+
+    # 5. Dismissible UpdateNoticeDialog & AboutSponsorDialog persistence with isolated QSettings
+    ini = QSettings(str(tmp_path / "update_test.ini"), QSettings.IniFormat)
+    assert updater.should_auto_check(ini) is True
+
+    dlg_skip = UpdateNoticeDialog(info, "0.7.1", settings=ini)
+    dlg_skip.skip_btn.click()
+    assert updater.skipped_version(ini) == "0.7.2"
+    assert updater.should_auto_check(ini) is True
+
+    dlg_off = UpdateNoticeDialog(info, "0.7.1", settings=ini)
+    dlg_off.disable_btn.click()
+    assert updater.should_auto_check(ini) is False
+
+    # AboutSponsorDialog reflects persisted setting & can toggle it back on and manually check
+    about = AboutSponsorDialog("0.7.1", settings=ini, update_checker=lambda: info)
+    assert about.auto_update_check.isChecked() is False
+    about.auto_update_check.setChecked(True)
+    assert updater.should_auto_check(ini) is True
+    about.check_update_btn.click()
+    assert _wait(qapp, lambda: about._update_dialog is not None, 2.0)
+    assert "0.7.2" in about._update_dialog.windowTitle()
+    about._update_dialog.close()
+    about.close()
+
+    # 6. MainWindow startup auto-check skips ignored version and disabled setting, pops for newer
+    win = MainWindow()
+    win.settings = ini
+    win._update_checker = lambda: info
+    # 0.7.2 is skipped -> must NOT pop
+    win._maybe_check_updates()
+    _wait(qapp, lambda: False, 0.15)
+    assert win._update_dialog is None
+    # Unskip -> must pop
+    updater.set_skipped_version(ini, "")
+    win._maybe_check_updates()
+    assert _wait(qapp, lambda: win._update_dialog is not None, 2.0)
+    win._update_dialog.close()
+    # UtilityPage SAI2 external import buttons exist and are disabled before SAI2 is loaded
+    assert hasattr(win.tools, "import_folder_button") and hasattr(win.tools, "import_files_button")
+    assert hasattr(win.tools, "group_combo")
+    win.close()
+
 
 
 

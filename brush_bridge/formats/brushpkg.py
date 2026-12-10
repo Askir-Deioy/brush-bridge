@@ -14,8 +14,8 @@ from ..core.storage import decode, encode, json_bytes, seal_source
 
 FORMAT = "brush-bridge-package"
 VERSION = "0.1"
-MAX_MEMBER = 256 * 1024 * 1024
-MAX_TOTAL = 1024 * 1024 * 1024
+MAX_MEMBER = 512 * 1024 * 1024
+MAX_TOTAL = 4 * 1024 * 1024 * 1024
 MAX_ENTRIES = 20000
 MAX_JSON = 32 * 1024 * 1024
 
@@ -123,8 +123,9 @@ def write_package(brushes, path):
         payloads.setdefault(name, data)
         return name
     entries = []
+    snapshot_cache: dict[str, bytes | None] = {}
     for i, brush in enumerate(brushes):
-        seal_source(brush)
+        seal_source(brush, embed_snapshot=True, snapshot_cache=snapshot_cache)
         name = f"brushes/{i:06d}.json"
         data = json_bytes(encode(brush, put))
         if len(data) > MAX_JSON:
@@ -145,7 +146,7 @@ def write_package(brushes, path):
     fd, tmp = tempfile.mkstemp(prefix=".brushpkg-", suffix=".part", dir=path.parent)
     os.close(fd)
     try:
-        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
             for name, data in payloads.items():
                 zf.writestr(name, data)
         read_package(tmp)

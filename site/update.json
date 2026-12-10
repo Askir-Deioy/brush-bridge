@@ -1,0 +1,18 @@
+{
+  "version": "0.7.2",
+  "tag": "v0.7.2-user",
+  "date": "2026-12-10",
+  "title": "Brush Bridge v0.7.2 综合兼容修复与更新推送版",
+  "highlights": [
+    "解除源笔刷文件超过 256 MiB 转换失败限制（BB-027），大笔刷包不再爆内存或报错",
+    "修复画世界 Pro v8 自制素材 .bru 无法识别问题（BB-025），完整读取内置与自制 PNG 笔尖/纸纹",
+    "修复 SAI2 导出包假分组与便捷导入流程（BB-024），03 便捷工具支持直接导入导出文件夹与常见笔刷文件",
+    "修复 Procreate .brushset 直转 CSP .sut 散布粒子压感缺失、联动双重笔刷尺寸畸变与混色误开问题（BB-026）",
+    "新增可随时开关/跳过版本的启动更新检查与公告推送功能；主力推荐免安装便携版 (.zip)"
+  ],
+  "notes": "完全免费开源、纯本地运行。强烈推荐下载免安装便携版 (.zip) 解压即用，减少 Windows 安装器拦截提示。",
+  "website_url": "https://brush.fallencinder.online/",
+  "release_url": "https://github.com/Askir-Deioy/brush-bridge/releases/latest",
+  "mirror_url": "https://pan.baidu.com/p/s/154wZSz4Fs0T_vwZ9flP0Mw?pwd=c2ca",
+  "mirror_label": "百度网盘国内分流（提取码 c2ca）"
+}

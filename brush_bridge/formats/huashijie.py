@@ -16,13 +16,14 @@ import io
 import re
 import struct
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 from PIL import Image
 
 from ..core.imaging import pad_square, round_tip, stroke_preview, tip_mask
-from ..core.model import Brush, BrushRef, BrushSource
+from ..core.model import Brush, BrushRef, BrushSource, Texture
 from ..core.plugin import FileInfo, FormatCodec, register_codec
 
 MAGIC = b"hsjbru"
@@ -169,41 +170,130 @@ def _find_metadata(data: bytes, start: int, end: int) -> tuple[int, bytes]:
     raise HuaShiJieFormatError("找不到画世界参数记录")
 
 
-def _records(path: Path) -> tuple[bytes, list[tuple[bytes, bytes, bytes, list[tuple[int, int, Any]]]]]:
+@dataclass
+class _BruRecord:
+    metadata: bytes
+    preview_png: bytes
+    tip_png: bytes
+    fields: list[tuple[int, int, Any]]
+    texture_png: bytes = b""
+    extra_blobs: list[bytes] = field(default_factory=list)
+    version: int = 5
+
+
+def _png_size(blob: bytes) -> Optional[tuple[int, int]]:
+    if len(blob) >= 24 and blob.startswith(PNG_SIG) and blob[12:16] == b"IHDR":
+        return int.from_bytes(blob[16:20], "big"), int.from_bytes(blob[20:24], "big")
+    return None
+
+
+def _classify_v8_blobs(fields: list[tuple[int, int, Any]], b1: bytes, b2: bytes, b3: bytes
+                       ) -> tuple[bytes, bytes, bytes, list[bytes]]:
+    """Map v8 record resource slots (b1, b2, b3) to (preview_png, tip_png, texture_png, extra_blobs)."""
+    f6 = str(_field_value(fields, 6, "") or "").strip()
+    f7 = str(_field_value(fields, 7, "") or "").strip()
+    is_builtin_shape = bool(re.fullmatch(r"pt\d+", f6, re.I))
+    is_builtin_tex = not f7 or bool(re.fullmatch(r"ps\d+", f7, re.I))
+
+    preview = tip = texture = b""
+    extras: list[bytes] = []
+    p1 = b1 if b1.startswith(PNG_SIG) else b""
+    p2 = b2 if b2.startswith(PNG_SIG) else b""
+    p3 = b3 if b3.startswith(PNG_SIG) else b""
+    for raw, png in ((b1, p1), (b2, p2), (b3, p3)):
+        if raw and not png:
+            extras.append(raw)
+
+    if p1 and p2:
+        sz1 = _png_size(p1)
+        if sz1 and max(sz1) <= 96:
+            preview = p1
+            if is_builtin_shape and not is_builtin_tex:
+                texture = p2
+            else:
+                tip = p2
+        else:
+            tip = p1
+            texture = p2
+    elif p1:
+        sz1 = _png_size(p1)
+        if sz1 and max(sz1) <= 96 and is_builtin_shape:
+            preview = p1
+        else:
+            tip = p1
+    elif p2:
+        if is_builtin_shape and not is_builtin_tex:
+            texture = p2
+        else:
+            tip = p2
+
+    if p3:
+        if not texture and not is_builtin_tex:
+            texture = p3
+        elif not tip:
+            tip = p3
+        elif not texture:
+            texture = p3
+        else:
+            extras.append(p3)
+    return preview, tip, texture, extras
+
+
+def _records(path: Path) -> tuple[bytes, list[_BruRecord]]:
     data = Path(path).read_bytes()
     if len(data) < HEADER_LEN or not data.startswith(MAGIC):
         raise HuaShiJieFormatError("不是画世界 Pro BRU 文件（缺少 hsjbru 头部）")
     version = int.from_bytes(data[8:10], "big")
     if version >= 8:
-        # Newer BRU exports may contain a sequence of parameter records without
-        # embedded preview/tip PNGs.  The first record length is stored in the
-        # global header.  Every following record has a 50-byte table prefix,
-        # with its metadata length at prefix offset 8.  The previous reader
-        # treated the whole tail as one protobuf record and therefore exposed
-        # only the first brush from a brush group.
-        records: list[tuple[bytes, bytes, bytes, list[tuple[int, int, Any]]]] = []
-        metadata_start = HEADER_LEN
-        metadata_len = int.from_bytes(data[0x6C:0x70], "big")
-        if metadata_len <= 0:
-            raise HuaShiJieFormatError("新版 BRU 缺少第一条参数记录长度")
-        while metadata_start < len(data):
-            metadata_end = metadata_start + metadata_len
-            if metadata_end > len(data):
-                raise HuaShiJieFormatError("新版 BRU 参数记录超出文件范围")
-            metadata = data[metadata_start:metadata_end]
+        # Newer v8+ BRU files store a 50-byte record header starting at 0x64
+        # (for the first brush, ending at HEADER_LEN = 0x96) and at each
+        # subsequent record's boundary. Each 50-byte header carries big-endian
+        # u32 lengths at +8 (metadata), +12 (blob1), +16 (blob2), +20 (blob3),
+        # and the absolute record end offset at +24. Any of blob1..blob3 may be
+        # 0 (built-in shape/texture) or hold an embedded custom PNG resource.
+        records: list[_BruRecord] = []
+        prefix_pos = HEADER_LEN - PREFIX_LEN  # 0x64
+        while prefix_pos < len(data):
+            if prefix_pos + PREFIX_LEN > len(data):
+                raise HuaShiJieFormatError("新版 BRU 多笔刷记录的索引前缀被截断")
+            metadata_len = int.from_bytes(data[prefix_pos + 8:prefix_pos + 12], "big")
+            b1_len = int.from_bytes(data[prefix_pos + 12:prefix_pos + 16], "big")
+            b2_len = int.from_bytes(data[prefix_pos + 16:prefix_pos + 20], "big")
+            b3_len = int.from_bytes(data[prefix_pos + 20:prefix_pos + 24], "big")
+            rec_end = int.from_bytes(data[prefix_pos + 24:prefix_pos + 28], "big")
+            if metadata_len <= 0:
+                raise HuaShiJieFormatError("新版 BRU 记录长度无效")
+            data_start = prefix_pos + PREFIX_LEN
+            m_end = data_start + metadata_len
+            b1_end = m_end + b1_len
+            b2_end = b1_end + b2_len
+            b3_end = b2_end + b3_len
+            if b3_end > len(data):
+                raise HuaShiJieFormatError("新版 BRU 记录资源超出文件范围")
+            metadata = data[data_start:m_end]
             fields = _parse_fields(metadata)
             if not fields or _field_value(fields, 3, None) is None:
                 raise HuaShiJieFormatError("新版 BRU 缺少笔刷名称字段")
-            records.append((metadata, b"", b"", fields))
-            if metadata_end == len(data):
-                break
-            prefix_end = metadata_end + PREFIX_LEN
-            if prefix_end > len(data):
-                raise HuaShiJieFormatError("新版 BRU 多笔刷记录的索引前缀被截断")
-            metadata_start = prefix_end
-            metadata_len = int.from_bytes(data[metadata_end + 8:metadata_end + 12], "big")
-            if metadata_len <= 0:
-                raise HuaShiJieFormatError("新版 BRU 多笔刷记录长度无效")
+            b1 = data[m_end:b1_end] if b1_len else b""
+            b2 = data[b1_end:b2_end] if b2_len else b""
+            b3 = data[b2_end:b3_end] if b3_len else b""
+            preview_png, tip_png, texture_png, extras = _classify_v8_blobs(fields, b1, b2, b3)
+            # If the header's record_end covers additional trailing bytes (e.g. a 4th custom PNG),
+            # advance to rec_end cleanly without losing alignment for the next brush.
+            next_pos = rec_end if (b3_end <= rec_end <= len(data)) else b3_end
+            if next_pos > b3_end:
+                tail = data[b3_end:next_pos]
+                if tail.startswith(PNG_SIG) and not texture_png:
+                    texture_png = tail
+                else:
+                    extras.append(tail)
+            records.append(_BruRecord(
+                metadata=metadata, preview_png=preview_png, tip_png=tip_png,
+                fields=fields, texture_png=texture_png, extra_blobs=extras, version=version,
+            ))
+            if len(records) > MAX_BRUSHES:
+                raise HuaShiJieFormatError("BRU 笔刷数量超过限制")
+            prefix_pos = next_pos
         return data, records
     # Header: magic[6], reserved[2], version u16 at 0x08, total length u32 at 0x0a.
     declared = int.from_bytes(data[10:14], "big")
@@ -221,7 +311,10 @@ def _records(path: Path) -> tuple[bytes, list[tuple[bytes, bytes, bytes, list[tu
             metadata_start, _ = _find_metadata(data, 12, preview_start)
         metadata = data[metadata_start:preview_start]
         fields = _parse_fields(metadata)
-        records.append((metadata, data[preview_start:preview_end], data[tip_start:tip_end], fields))
+        records.append(_BruRecord(
+            metadata=metadata, preview_png=data[preview_start:preview_end],
+            tip_png=data[tip_start:tip_end], fields=fields, version=version,
+        ))
     return data, records
 
 
@@ -236,28 +329,51 @@ def _image(data: bytes) -> Image.Image:
         return im.convert("RGBA")
 
 
-def _record_to_brush(path: Path, index: int, item) -> Brush:
-    metadata, preview_png, tip_png, fields = item
+def _texture_gray(data: bytes) -> Image.Image:
+    """Convert an embedded Huashijie texture PNG (often black ink + alpha) to a white-paper grayscale image."""
+    rgba = _image(data)
+    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    bg.alpha_composite(rgba)
+    return bg.convert("L")
+
+
+def _tip_gray(data: bytes) -> Image.Image:
+    tip_rgba = _image(data)
+    tip = tip_rgba.getchannel("A")
+    if tip.getbbox() is None or tip.getextrema() == (255, 255):
+        # Fully transparent or fully opaque grayscale PNG without alpha mask.
+        tip = tip_rgba.convert("L")
+    return tip
+
+
+def _record_to_brush(path: Path, index: int, item: _BruRecord) -> Brush:
+    metadata = item.metadata
+    preview_png = item.preview_png
+    tip_png = item.tip_png
+    texture_png = item.texture_png
+    fields = item.fields
     name = _field_value(fields, 3, f"画世界笔刷 {index + 1}")
     if not isinstance(name, str) or not name.strip():
         name = f"画世界笔刷 {index + 1}"
-    if preview_png and tip_png:
-        preview = _image(preview_png)
-        tip_rgba = _image(tip_png)
-        tip = tip_rgba.getchannel("A")
-        if tip.getbbox() is None:
-            # A few old exports use a fully opaque grayscale image instead of alpha.
-            tip = tip_rgba.convert("L")
+    preview = _image(preview_png) if preview_png else None
+    tip: Optional[Image.Image] = None
+    if tip_png:
+        tip = _tip_gray(tip_png)
         b = Brush(name=name.strip(), tips=[tip], preview=preview)
     else:
-        # v8 basic brushes can omit raster resources and rely on a computed
-        # round tip.  Keep the public model honest instead of inventing an
-        # embedded PNG that was never present in the source file.
-        b = Brush(name=name.strip(), tips=[])
+        # v8 basic brushes can omit a custom tip PNG and rely on a built-in shape.
+        b = Brush(name=name.strip(), tips=[], preview=preview)
+    if texture_png:
+        tex_img = _texture_gray(texture_png)
+        tex_id = str(_field_value(fields, 7, "") or f"{b.name} 纸纹")
+        b.texture = Texture(image=tex_img, name=tex_id, scale=1.0, depth=0.5)
+        b.resources["grain"] = {"status": "embedded", "name": f"brush[{index}].texture.png",
+                                "width": tex_img.width, "height": tex_img.height}
     b.size_px = max(1.0, float(_field_value(fields, 8, 30.0)))
     b.opacity = max(0.0, min(1.0, float(_field_value(fields, 13, 1.0))))
     b.spacing = max(0.0, min(10.0, float(_field_value(fields, 17, 0.1))))
     b.flow = max(0.0, min(1.0, float(_field_value(fields, 22, 1.0))))
+    b.roundness = max(0.01, min(1.0, float(_field_value(fields, 24, 1.0))))
     b.group = ""
     b.extensions["huashijie"] = {
         "schema": "hsjbru-wire-observed-1",
@@ -265,16 +381,21 @@ def _record_to_brush(path: Path, index: int, item) -> Brush:
                     for n, _wire, value in fields},
         "metadata": metadata,
     }
-    if tip_png:
+    if tip is not None:
         b.resources["tip"] = {"status": "embedded", "name": f"brush[{index}].tip.png",
                                "width": tip.width, "height": tip.height}
-    version = "8" if not tip_png else FORMAT_VERSION
+    version = str(item.version) if item.version else (FORMAT_VERSION if tip_png else "8")
     b.source = BrushSource(app="huashijie", format="huashijie", version=version,
                            path=str(path), index=index,
-                           native={"metadata": metadata, "preview_png": preview_png, "tip_png": tip_png})
+                           native={"metadata": metadata, "preview_png": preview_png,
+                                   "tip_png": tip_png, "texture_png": texture_png})
     b.warn("画世界 Pro BRU 已读取；复杂参数保存在主存档扩展区，导出后需要在画世界 Pro 中实机核对。")
     if not tip_png:
-        b.warn("新版 BRU 未内嵌笔尖图片，按计算硬圆笔尖读取。")
+        f6 = str(_field_value(fields, 6, "") or "")
+        if f6 and re.fullmatch(r"pt\d+", f6, re.I):
+            b.warn(f"新版 BRU 使用了画世界内置笔尖「{f6}」（文件未内嵌该图），已按圆形笔尖近似。")
+        else:
+            b.warn("新版 BRU 未内嵌笔尖图片，按计算硬圆笔尖读取。")
     return b
 
 
@@ -388,12 +509,32 @@ class HuaShiJieCodec(FormatCodec):
         _raw, records = _records(Path(path))
         refs: list[BrushRef] = []
         for i, item in enumerate(records):
-            fields = item[3]
+            fields = item.fields
             name = _field_value(fields, 3, f"画世界笔刷 {i + 1}")
             if not isinstance(name, str) or not name.strip():
                 name = f"画世界笔刷 {i + 1}"
-            refs.append(BrushRef(name=name, key=str(i), loader=lambda i=i: self.read_one(Path(path), i),
-                                 thumbnail=lambda item=item: _image(item[1]), detail="内嵌笔尖与预览"))
+
+            def _thumb(item: _BruRecord = item) -> Image.Image:
+                if item.preview_png:
+                    return _image(item.preview_png)
+                if item.tip_png:
+                    return _tip_gray(item.tip_png)
+                if item.texture_png:
+                    im = _texture_gray(item.texture_png)
+                    im.thumbnail((128, 128))
+                    return im
+                return round_tip(64, 1.0, max(0.05, min(1.0, float(_field_value(item.fields, 24, 1.0)))))
+
+            parts = []
+            if item.tip_png:
+                parts.append("自定义笔尖")
+            if item.texture_png:
+                parts.append("自定义纸纹")
+            if item.preview_png:
+                parts.append("预览")
+            detail = "含" + "与".join(parts) if parts else f"HSJBRU v{item.version} 参数笔刷"
+            refs.append(BrushRef(name=name.strip(), key=str(i), loader=lambda i=i: self.read_one(Path(path), i),
+                                 thumbnail=_thumb, detail=detail))
         return refs
 
     def read_one(self, path: Path, index: int) -> Brush:

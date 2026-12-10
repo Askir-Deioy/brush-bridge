@@ -24,6 +24,8 @@ TESTER_THANKS = (
 REPO_URL = "https://github.com/Askir-Deioy/brush-bridge"
 UPSTREAM_URL = "https://github.com/CanderFlower/brush-bridge"
 WEBSITE_URL = "https://brush.fallencinder.online"
+UPDATE_MANIFEST_URL = "https://brush.fallencinder.online/update.json"
+GITHUB_RELEASES_API_URL = "https://api.github.com/repos/Askir-Deioy/brush-bridge/releases/latest"
 
 # 专用问题反馈邮箱（软件「关于」弹窗与文案同步更新）
 FEEDBACK_EMAIL = "brushbridge@outlook.com"

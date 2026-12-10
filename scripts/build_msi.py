@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import runpy
+import uuid
 from ctypes import POINTER, WinDLL, WinError, byref, c_void_p, c_wchar_p, wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -92,14 +93,23 @@ def _add_contents(db, cab, directory, source: Path, logical: str):
     return directory
 
 
-def build(source: Path, output: Path) -> Path:
+def _product_code(compact: bool, scope: str) -> str:
+    base = USER_PRODUCT_CODE if compact else PRODUCT_CODE
+    derived = uuid.uuid5(uuid.UUID(base), f"{scope}:{PRODUCT_VERSION}")
+    return "{" + str(derived).upper() + "}"
+
+
+def build(source: Path, output: Path, *, scope: str = "user") -> Path:
     source = source.resolve()
     output = output.resolve()
     compact = (source / "BrushBridge.exe").is_file() and (source / "_internal").is_dir()
     full = (source / "BrushBridge" / "BrushBridge.exe").is_file()
     if not compact and not full:
         raise SystemExit(f"源发布目录缺少 BrushBridge.exe 或 BrushBridge/BrushBridge.exe：{source}")
-    product_code = USER_PRODUCT_CODE if compact else PRODUCT_CODE
+    if scope not in ("user", "machine"):
+        raise SystemExit(f"不支持的安装范围：{scope}（仅支持 user 或 machine）")
+    upgrade_code = USER_PRODUCT_CODE if compact else PRODUCT_CODE
+    product_code = _product_code(compact, scope)
     output.parent.mkdir(parents=True, exist_ok=True)
     db = msilib.init_database(
         str(output), msilib.schema, PRODUCT_NAME, product_code, PRODUCT_VERSION, MANUFACTURER
@@ -107,6 +117,16 @@ def build(source: Path, output: Path) -> Path:
     db.Close()
     _set_utf8_codepage(output)
     db = msilib.OpenDatabase(str(output), msilib.MSIDBOPEN_TRANSACT)
+    si = db.GetSummaryInformation(20)
+    if scope == "user":
+        # Bit 2 (compressed long filenames) | Bit 8 (msidbSumInfoSourceTypeNoElevation)
+        # lets Windows Installer install into %LOCALAPPDATA% without triggering UAC.
+        si.SetProperty(msilib.PID_WORDCOUNT, 2 | 8)
+        si.SetProperty(msilib.PID_PAGECOUNT, 500)
+    else:
+        si.SetProperty(msilib.PID_WORDCOUNT, 2)
+        si.SetProperty(msilib.PID_PAGECOUNT, 200)
+    si.Persist()
     cab = msilib.CAB("BrushBridge.cab")
     feature = msilib.Feature(
         db,
@@ -120,8 +140,9 @@ def build(source: Path, output: Path) -> Path:
     # The physical paths under TARGETDIR are source paths; DefaultDir values
     # describe the installed Windows locations.
     target = msilib.Directory(db, cab, None, str(source), "TARGETDIR", "SourceDir")
-    program_files = msilib.Directory(db, cab, target, ".", "ProgramFiles64Folder", ".")
-    install = msilib.Directory(db, cab, program_files, ".", "INSTALLDIR", "BrushBridge")
+    root_folder = "LocalAppDataFolder" if scope == "user" else "ProgramFiles64Folder"
+    install_parent = msilib.Directory(db, cab, target, ".", root_folder, ".")
+    install = msilib.Directory(db, cab, install_parent, ".", "INSTALLDIR", "BrushBridge")
 
     if compact:
         gui = _add_contents(db, cab, install, source, "User")
@@ -178,17 +199,19 @@ def build(source: Path, output: Path) -> Path:
     msilib.add_data(db, "InstallExecuteSequence", msilib.sequence.InstallExecuteSequence)
     msilib.add_data(db, "InstallUISequence", msilib.sequence.InstallUISequence)
     msilib.add_data(db, "AdminExecuteSequence", msilib.sequence.AdminExecuteSequence)
-    msilib.add_data(
-        db,
-        "Property",
-        [
-            ("ARPPRODUCTICON", "BrushBridgeIcon"),
-            ("ARPHELPLINK", "https://github.com/Askir-Deioy/brush-bridge"),
-            ("ARPURLINFOABOUT", "https://github.com/Askir-Deioy/brush-bridge"),
-            ("ARPNOMODIFY", "1"),
-            ("ARPNOREPAIR", "1"),
-        ],
-    )
+    props = [
+        ("UpgradeCode", upgrade_code),
+        ("ARPPRODUCTICON", "BrushBridgeIcon"),
+        ("ARPHELPLINK", "https://brush.fallencinder.online"),
+        ("ARPURLINFOABOUT", "https://github.com/Askir-Deioy/brush-bridge"),
+        ("ARPNOMODIFY", "1"),
+        ("ARPNOREPAIR", "1"),
+    ]
+    if scope == "user":
+        props.append(("MSIINSTALLPERUSER", "1"))
+    else:
+        props.append(("ALLUSERS", "1"))
+    msilib.add_data(db, "Property", props)
     cab.commit(db)
     db.Close()
     return output
@@ -198,9 +221,15 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", required=True, help="onedir release directory")
     parser.add_argument("--out", required=True, help="output .msi path")
+    parser.add_argument(
+        "--scope",
+        choices=("user", "machine"),
+        default="user",
+        help="installation scope: per-user %%LOCALAPPDATA%% without UAC (default) or per-machine Program Files",
+    )
     args = parser.parse_args()
-    path = build(Path(args.source), Path(args.out))
-    print(f"MSI: {path}\nSize: {path.stat().st_size} bytes")
+    path = build(Path(args.source), Path(args.out), scope=args.scope)
+    print(f"MSI ({args.scope}): {path}\nSize: {path.stat().st_size} bytes")
     return 0
 
 

@@ -15,6 +15,7 @@ from . import model
 
 MAX_DEPTH = 64
 MAX_IMAGE_PIXELS = 64_000_000
+MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 
 # These fields were added after .brushpkg files began storing fingerprints.
 # Their default values must hash the same as their absence in older archives.
@@ -129,18 +130,35 @@ def fingerprint(brush):
     return hashlib.sha256(json_bytes(encode(vals, blob, for_fingerprint=True))).hexdigest()
 
 
-def seal_source(brush):
-    """Capture once, before the caller can edit; never rewrite a stored baseline."""
+def seal_source(brush, *, embed_snapshot: bool = True, snapshot_cache: dict[str, bytes | None] | None = None):
+    """Capture once, before the caller can edit; never rewrite a stored baseline.
+
+    Raw full-file snapshots are optional archive attachments for ``.brushpkg`` and
+    are only embedded when the source file is within ``MAX_SNAPSHOT_BYTES``.
+    Larger source files (such as >256 MiB brush packs) still seal their
+    fingerprint and convert normally without failing or exhausting RAM.
+    """
+    from .. import __version__
     if not brush.source.fingerprint:
-        from .. import __version__
-        baseline = fingerprint(brush)
+        brush.source.fingerprint = fingerprint(brush)
+        brush.source.parser_version = __version__
+    if embed_snapshot and not brush.source.snapshots:
         path = Path(brush.source.path) if brush.source.path else None
         if path and path.is_file() and brush.source.format != "brushpkg":
-            if path.stat().st_size > 256 * 1024 * 1024:
-                raise ValueError("源文件超过 256 MiB 存档限制")
-            brush.source.snapshots.setdefault(path.name, path.read_bytes())
-        brush.source.fingerprint = baseline
-        brush.source.parser_version = __version__
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = -1
+            if 0 <= size <= MAX_SNAPSHOT_BYTES:
+                key = str(path)
+                if snapshot_cache is not None and key in snapshot_cache:
+                    raw = snapshot_cache[key]
+                else:
+                    raw = path.read_bytes()
+                    if snapshot_cache is not None:
+                        snapshot_cache[key] = raw
+                if raw is not None:
+                    brush.source.snapshots.setdefault(path.name, raw)
     return brush
 
 

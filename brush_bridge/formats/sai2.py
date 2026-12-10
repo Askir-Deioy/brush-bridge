@@ -1048,7 +1048,15 @@ def register_tools(cat_dir: Path, tool_ids: list[int], group_name: str) -> tuple
         gpath.write_bytes(dump_sait(secs).encode("utf-8"))
         changed.append(gpath)
         return changed, backups
-    existing = [int(m.group(1)) for f in cat_dir.glob("_*.saitgrp") if (m := re.fullmatch(r"_(\d+)", f.stem))]
+    existing = {
+        int(m.group(1))
+        for d in (cat_dir, cat_dir / "bak") if d.is_dir()
+        for f in d.glob("_*.saitgrp")
+        if (m := re.fullmatch(r"_(\d+)", f.stem))
+    }
+    if sset.is_file():
+        for _g, _n, _s in groups:
+            existing.add(_g)
     gid = max(existing, default=0) + 1
     gpath = cat_dir / f"_{gid}.saitgrp"
     head: Section = [("vsbpos", "I", 0), ("name", "U", group_name), ("csrbid0", "I", 0), ("csrbid1", "I", 0),
@@ -1060,7 +1068,7 @@ def register_tools(cat_dir: Path, tool_ids: list[int], group_name: str) -> tuple
         secs = read_sait(sset)
         backups.append(backup(sset))
     else:
-        secs = [[("curgid", "I", gid), ("tabno", "I", 0), ("newgid", "I", gid)]]
+        secs = [[("curgid", "I", gid), ("tabno", "I", 0), ("newgid", "I", 0)]]
     while len(secs) < 2:
         secs.append([])
     idx = max((int(k) for k, _t, _v in secs[1] if str(k).isdigit()), default=-1) + 1
@@ -1072,18 +1080,18 @@ def register_tools(cat_dir: Path, tool_ids: list[int], group_name: str) -> tuple
 
 README_TEXT = """SAI2 笔刷包（由 brush-bridge 生成）
 
-手动安装方法：
-1. 关闭 SAI2。
-2. 打开 SAI2 的设置文件夹：
-   文档\\SYSTEMAX Software Development\\SAIv2\\settings
-   （2020-01-07 之前的旧版 SAI2：sai2.exe 所在的文件夹）
-3. 把本包里的 scatter、brushfom、brushtex 文件夹复制进去（合并文件夹，不要覆盖同名文件）。
-4. 启动 SAI2：
-   - 散布形状：在“散布”工具或画笔的“笔刷形态”下拉列表中选择；
-   - 笔刷形状：在画笔/水彩笔的“笔刷形态”下拉列表中选择；
-   - 笔刷纹理：在“笔刷纹理”下拉列表中选择。
-custool 文件夹里是对应的自定义工具参数。它们需要登记到工具组里才会显示；
-请按 SAI2 的版本说明在软件中完成登记，Brush Bridge 只负责生成这些文件。
+推荐安装方法（最省心，一键导入工具 + 形状 + 纹理）：
+1. 先完全关闭 SAI2（SAI2 退出时会覆盖工具组配置）。
+2. 打开 Brush Bridge → 切换到「03 便捷工具」→ 在「01 / SAI2 连接」里选择本机的 sai2.exe。
+3. 在「03 / SAI2 笔刷管理」里选好目标工具组（如「基本」或「导入笔刷」），点击「导入笔刷包(文件夹)…」，选中本文件夹即可自动备份并安装。
+4. 重新启动 SAI2，在对应工具组标签里即可直接使用。
+
+手动复制素材方法（仅限含 scatter / brushfom / brushtex 文件夹的笔刷）：
+1. 关闭 SAI2，打开设置目录：文档\\SYSTEMAX Software Development\\SAIv2\\settings
+   （2020-01-07 之前的旧版 SAI2：sai2.exe 所在目录）
+2. 将本包中存在的 scatter、brushfom、brushtex 文件夹合并复制进去（不要覆盖同名文件）。
+3. 注意：custool\\nrm\\*.saitdat 是完整工具参数文件，切勿直接覆盖 SAI2 目录里已有的同名 1.saitdat，
+   请使用上方 Brush Bridge 内置导入功能自动分配新编号并登记到工具组。
 """
 
 
@@ -1301,6 +1309,7 @@ def list_settings(root: Path, include_textures: bool = True) -> list[BrushRef]:
         groups = tool_groups(d) if d.is_dir() else []
         order = {tid: (gi, slot) for gi, (_g, _n, slots) in enumerate(groups) for slot, tid in slots}
         names = tool_group_names(d) if d.is_dir() else {}
+        has_groups = bool(groups)
         for f in sorted(files, key=lambda f: order.get(int(f.stem) if f.stem.isdigit() else -1, (999, 0))):
             try:
                 secs = read_sait(f)
@@ -1328,10 +1337,14 @@ def list_settings(root: Path, include_textures: bool = True) -> list[BrushRef]:
                 except Exception:
                     return None
 
+            # Real SAI2 settings directories organize tools into tabs; standalone exported
+            # brush packages have no .saitgrp files and should not invent a synthetic group.
+            ref_group = join_group("自定义工具", cat_label, group) if (has_groups or cat != "nrm") else ""
+            detail_tail = "" if (group or not has_groups) else "（未分组）"
             refs.append(BrushRef(name=label, key=f"custool/{cat}/{f.name}",
-                                 group=join_group("自定义工具", cat_label, group),
+                                 group=ref_group,
                                  loader=loader, thumbnail=thumb,
-                                 detail=f"{TOOL_LABELS.get(tid, tid)}工具" + ("" if group else "（未分组）")))
+                                 detail=f"{TOOL_LABELS.get(tid, tid)}工具{detail_tail}"))
     kinds = ["scatter", "brshape", "bristle", "blotmap"] + (list(TEXTURE_KINDS) if include_textures else [])
     for kind in kinds:
         for d in asset_dirs(root, kind):

@@ -149,6 +149,17 @@ def _validate(c, files, count, stage, *, allow_missing_resources=False):
                 raise ValueError(f"输出回读发现缺失关键笔尖：{brush.name}")
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        while True:
+            chunk = fh.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_missing_optional=False,
                     progress=None, load_errors=None, **options):
     from .plugin import codec
@@ -160,6 +171,7 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
     out_path.parent.mkdir(parents=True, exist_ok=True)
     result = ExportResult()
     successful = []
+    snapshot_cache: dict[str, bytes | None] = {}
     with tempfile.TemporaryDirectory(prefix=".brush-export-", dir=out_path.parent) as tmp:
         stage = Path(tmp)
         for i, original in enumerate(brushes):
@@ -173,7 +185,7 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
                 result.cancelled = True
                 continue
             try:
-                seal_source(original)
+                seal_source(original, embed_snapshot=(cid == "brushpkg"), snapshot_cache=snapshot_cache)
                 b = prepare_export(original) if cid != "brushpkg" else prepare_export_package(original)
                 if cid != "brushpkg":
                     for role, resource in b.resources.items():
@@ -240,7 +252,7 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
         report = {"schema_version": "0.1", "target": target, "codec": cid,
                   "capabilities": capability_text(target), "cancelled": result.cancelled,
                   "summary": {"succeeded": result.succeeded, "total": len(brushes) + len(load_errors or [])}, "brushes": result.entries,
-                  "files": [{"path": str(p), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in result.files]}
+                  "files": [{"path": str(p), "sha256": _sha256_file(p)} for p in result.files]}
         for error in load_errors or []:
             result.entries.append({"name": "读取失败", "status": "failed", "file_validation": "not_run",
                                    "app_import": "not_verified", "stroke_fidelity": "not_verified",
