@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import zipfile
 from pathlib import Path
 
 from .core import convert
@@ -88,11 +89,49 @@ def cmd_convert(a) -> int:
     return 0 if result.ok and not errors else (2 if result.succeeded else 1)
 
 
+def cmd_patches(a) -> int:
+    from .core.patches import patch_manager, safe_mode_enabled
+
+    manager = patch_manager()
+    try:
+        if a.action == "list":
+            statuses = {"loaded": "已加载", "disabled": "已禁用", "error": "加载失败",
+                        "incompatible": "版本不兼容", "safe_mode": "安全模式", "discovered": "待加载"}
+            records = manager.list_patches()
+            if not records:
+                _out("未发现补丁。")
+            for record in records:
+                manifest = record.manifest
+                _out(f"{manifest.id}  {manifest.version}  {statuses[record.status]} ({record.status})  {manifest.name}")
+                if record.error:
+                    _out(f"  {record.error}")
+        elif a.action == "bridges":
+            bridges = manager.list_app_bridges()
+            if not bridges:
+                _out("安全模式下未加载桥接。" if safe_mode_enabled() else "未发现已注册的绘画软件桥接。")
+            for bridge in bridges:
+                _out(f"{bridge.id}  {bridge.app_id}  {bridge.bridge_kind}  {bridge.name}  ({bridge.patch_id})")
+        elif a.action == "install":
+            manifest = manager.install_patch(Path(a.path))
+            _out(f"已安装并启用补丁 {manifest.id} {manifest.version}")
+        elif a.action == "remove":
+            manager.uninstall_patch(a.id)
+            _out(f"已移除补丁 {a.id}")
+        else:
+            enabled = a.action == "enable"
+            manager.set_patch_enabled(a.id, enabled)
+            _out(f"已{'启用' if enabled else '禁用'}补丁 {a.id}")
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+        _out(f"补丁操作失败：{exc}")
+        return 1
+    return 0
+
+
 def main(argv=None) -> int:
     if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    load_plugins()
     p = argparse.ArgumentParser(prog="brush-bridge-cli", description="Convert brushes between painting apps.")
+    p.add_argument("--safe-mode", action="store_true", help="安全模式：跳过外部补丁")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("formats", help="list supported formats").set_defaults(fn=cmd_formats)
     s = sub.add_parser("list", help="list brushes in a file")
@@ -110,7 +149,21 @@ def main(argv=None) -> int:
     s.add_argument("--only", help="brush indices, e.g. 0,3,5-8")
     s.add_argument("--ignore-missing-optional", action="store_true", help="明确忽略缺少的可选颗粒并记录报告")
     s.set_defaults(fn=cmd_convert)
+    s = sub.add_parser("patches", help="管理外部补丁和绘画软件桥接")
+    s.set_defaults(fn=cmd_patches)
+    actions = s.add_subparsers(dest="action", required=True)
+    actions.add_parser("list", help="列出已发现的补丁和状态")
+    actions.add_parser("install", help="从目录或压缩包安装补丁").add_argument("path")
+    actions.add_parser("enable", help="启用补丁").add_argument("id")
+    actions.add_parser("disable", help="禁用补丁").add_argument("id")
+    actions.add_parser("remove", help="移除用户目录中的补丁").add_argument("id")
+    actions.add_parser("bridges", help="列出已注册的绘画软件桥接")
     a = p.parse_args(argv)
+    if a.safe_mode:
+        from .core.patches import set_safe_mode
+        set_safe_mode(True)
+    if a.cmd != "patches" or a.action in {"list", "bridges"}:
+        load_plugins()
     return a.fn(a)
 
 

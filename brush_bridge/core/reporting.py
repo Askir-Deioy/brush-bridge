@@ -162,6 +162,7 @@ def _sha256_file(path: Path) -> str:
 
 def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_missing_optional=False,
                     progress=None, load_errors=None, **options):
+    from .patches import apply_brush_transforms
     from .plugin import codec
     cid = TARGETS.get(target, target)
     c = codec(cid)
@@ -188,6 +189,8 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
                 seal_source(original, embed_snapshot=(cid == "brushpkg"), snapshot_cache=snapshot_cache)
                 b = prepare_export(original) if cid != "brushpkg" else prepare_export_package(original)
                 if cid != "brushpkg":
+                    b = apply_brush_transforms(b, stage="pre_export", target=cid)
+                    row["warnings"] = list(b.notes)
                     for role, resource in b.resources.items():
                         if resource.get("status") == "missing":
                             usable = (role == "tip" and (bool(b.tips) or

@@ -4,13 +4,16 @@ Everything runs on temporary folders; the user's real SAI2 settings are only eve
 """
 import shutil
 import sys
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
 from brush_bridge.apps import sai2 as app_mod
+from brush_bridge.core import system
 from brush_bridge.core.model import Brush, Dynamic, Texture, WetMix
 from brush_bridge.core.plugin import AppInstall, app, codec, sniff
 from brush_bridge.formats import sai2 as s
@@ -488,4 +491,379 @@ def test_standalone_export_group_and_install_into_existing_group_and_sut(setting
     assert "测试分组" in ad.list_groups(inst)
     custom_names = [r.name for r in ad.list_brushes(inst) if r.group.endswith(" / 测试分组")]
     assert "直导CSP勾线" in custom_names
+
+
+def _numbered_brushes(count):
+    return [Brush(name=f"笔刷 {i + 1}", size_px=12) for i in range(count)]
+
+
+@pytest.fixture
+def closed_sai2(monkeypatch):
+    adapter = app("sai2")
+    monkeypatch.setattr(adapter, "is_running", lambda inst: False)
+    return adapter
+
+
+@pytest.mark.parametrize(("group", "gid", "initial_slots"), [
+    ("导入笔刷", 2, []),
+    ("基本", 1, [(0, 1), (1, 2)]),
+])
+def test_install_sequential_tools_in_grid(settings, closed_sai2, group, gid, initial_slots):
+    inst = _inst(settings)
+    nrm = settings / "custool" / "nrm"
+    slots = list(initial_slots)
+    tabs = {"0": "1", "1": "2"} if gid == 2 else {"0": "1"}
+    for offset, brush in enumerate(_numbered_brushes(20)):
+        slot, tid = len(slots), offset + 8
+        result = closed_sai2.install(inst, [brush], group_name=group)
+        assert result.ok and not result.needs_app_closed, result.message
+        assert result.files[0] == nrm / f"{tid}.saitdat"
+        assert (nrm / f"_{gid}.saitgrp") in result.files
+        assert s.sait_values(s.read_sait(result.files[0])[0])["name"] == brush.name
+        slots.append((slot, tid))
+        group_sections = s.read_sait(nrm / f"_{gid}.saitgrp")
+        assert s.sait_values(group_sections[0])["name"] == group
+        assert group_sections[1] == [(str(i), "", str(t)) for i, t in slots]
+        assert s.sait_values(s.read_sait(nrm / "_0.saitset")[1]) == tabs
+        assert "普通图层工具面板" in result.message and f"工具组「{group}」" in result.message
+        row, col = divmod(slot, 4)
+        assert f"第 {row + 1} 行第 {col + 1} 格起" in result.message
+        assert ("在工具组内向下滚动工具面板" in result.message) == (row >= 4)
+    assert [r.name for r in closed_sai2.list_brushes(inst) if r.group.endswith(f" / {group}")][-20:] == [
+        b.name for b in _numbered_brushes(20)
+    ]
+
+
+def test_existing_group_fills_holes_and_sanitizes_slots(settings, closed_sai2):
+    nrm = settings / "custool" / "nrm"
+    gpath = nrm / "_1.saitgrp"
+    gpath.write_bytes(("name=U:基本\n.\n0=1\n00=77\n997=2\n1000=123\n-1=123\n"
+                       "²=123\n3=２\n4=I:２\n5=0\n6=65536\n.\n--EOF--\n").encode("utf-8"))
+    assert s.tool_groups(nrm) == [(1, "基本", [(0, 1), (997, 2)])]
+    result = closed_sai2.install(_inst(settings), _numbered_brushes(4), group_name="基本")
+    assert result.ok and result.backup.read_bytes() != gpath.read_bytes()
+    assert s.tool_groups(nrm) == [(1, "基本", [(0, 1), (1, 8), (2, 9), (3, 10), (4, 11), (997, 2)])]
+    assert "第 1 行第 2 格起，至第 2 行第 1 格" in result.message
+    assert s.read_sait(gpath)[1] == [(str(i), "", str(t)) for i, t in s.tool_groups(nrm)[0][2]]
+
+
+def test_full_group_rolls_back_tools_and_same_batch_duplicates(settings, closed_sai2):
+    nrm = settings / "custool" / "nrm"
+    gpath = nrm / "_1.saitgrp"
+    gpath.write_bytes(s.dump_sait([[("name", "U", "基本")],
+                                   [(str(i), "", str(i + 1)) for i in range(1000)]]).encode("utf-8"))
+    before = _snapshot(nrm)
+    [brush] = _numbered_brushes(1)
+    result = closed_sai2.install(_inst(settings), [brush, brush], group_name="基本")
+    assert not result.ok and not result.files
+    assert "1000" in result.message and "剩余格子不足" in result.message
+    assert "没有重复添加" not in result.message
+    assert _snapshot(nrm) == before
+
+
+def test_group_ids_wrap_and_reserve_ids_from_tab_file(settings, closed_sai2):
+    nrm = settings / "custool" / "nrm"
+    (nrm / "bak" / "_254.saitgrp").touch()
+    sset = nrm / "_0.saitset"
+    sset.write_bytes(b"curgid=I:1\n.\n0=1\n1=2\n.\n--EOF--\n")
+    assert s.saitset_group_ids(nrm) == {1, 2}
+    for i, (gid, brush) in enumerate(zip([255, 3, 4], _numbered_brushes(3))):
+        group = f"新组 {i}"
+        result = closed_sai2.install(_inst(settings), [brush], group_name=group)
+        assert result.ok and (nrm / f"_{gid}.saitgrp") in result.files
+        assert (gid, group, [(0, i + 8)]) in s.tool_groups(nrm)
+    assert [int(tid) for _index, _kind, tid in s.read_sait(sset)[1]] == [1, 2, 255, 3, 4]
+    assert not (nrm / "_2.saitgrp").exists() and not (nrm / "_256.saitgrp").exists()
+
+
+def test_tool_ids_wrap_and_reserve_links_and_unwritten_slots(settings, closed_sai2):
+    nrm = settings / "custool" / "nrm"
+    (nrm / "bak" / "65534.saitdat").touch()
+    (nrm / "3.saitlnk").touch()
+    (nrm / "².saitdat").touch()
+    group = nrm / "_1.saitgrp"
+    group.write_bytes(group.read_bytes().replace(b"1=2\n", b"1=2\n2=4\n"))
+    assert s.next_tool_id(nrm) == 65535
+    assert s.allocate_tool_ids(nrm, 3, first_id=65534) == [65535, 5, 6]
+    result = closed_sai2.install(_inst(settings), _numbered_brushes(3))
+    assert result.ok and [p.stem for p in result.files if p.suffix == ".saitdat"] == ["65535", "5", "6"]
+    assert s.tool_groups(nrm)[1][2] == [(0, 65535), (1, 5), (2, 6)]
+    assert s.next_tool_id(nrm) == 8
+    assert not (nrm / "65536.saitdat").exists()
+    assert s.list_settings(settings) and s.read_settings(settings)
+
+
+def test_category_tool_limit_is_checked_after_dedup(settings, closed_sai2, monkeypatch):
+    nrm = settings / "custool" / "nrm"
+    assert s.MAX_CATEGORY_TOOLS == 10000
+    monkeypatch.setattr(s, "MAX_CATEGORY_TOOLS", 3)
+    first, second = _numbered_brushes(2)
+    assert closed_sai2.install(_inst(settings), [first, first]).ok
+    before = _snapshot(nrm)
+    assert closed_sai2.install(_inst(settings), [first]).ok
+    result = closed_sai2.install(_inst(settings), [first, second])
+    assert not result.ok and "最多容纳 3 个" in result.message
+    assert _snapshot(nrm) == before
+
+
+@pytest.mark.parametrize("group", ["基本", "新建"])
+def test_tab_ceiling_compacts_in_order_and_keeps_missing_group_refs(settings, group):
+    nrm = settings / "custool" / "nrm"
+    sset = nrm / "_0.saitset"
+    sset.write_bytes("curgid=I:5\ntabno=I:99\n.\n99=5\n98=2\n98=7\n97=2\n96=256\n９５=8\n94=I:９\n.\n--EOF--\n".encode("utf-8"))
+    assert s.saitset_group_ids(nrm) == {2, 5, 7}
+    result = s.register_tools_detailed(nrm, [8], group)
+    assert result.group_name == group
+    assert result.group_id == (1 if group == "基本" else 8)
+    assert result.created_group == (group == "新建")
+    assert result.slots == ([(2, 8)] if group == "基本" else [(0, 8)])
+    head, tabs = s.read_sait(sset)
+    assert tabs == [("0", "", "2"), ("1", "", "5"), ("2", "", str(result.group_id))]
+    assert s.sait_values(head)["tabno"] == 1
+    assert sset in result.changed and any("_0." in f.name for f in result.backups)
+
+
+def test_full_tab_list_refuses_new_group(settings):
+    nrm = settings / "custool" / "nrm"
+    sset = nrm / "_0.saitset"
+    sset.write_bytes(s.dump_sait([[("curgid", "I", 1)],
+                                   [(str(i), "", str(i + 1)) for i in range(100)]]).encode("utf-8"))
+    before = _snapshot(nrm)
+    with pytest.raises(ValueError, match="最多容纳 100 个工具组"):
+        s.register_tools_detailed(nrm, [8], "新建")
+    assert _snapshot(nrm) == before
+
+
+def test_long_group_name_is_normalized_on_every_install(settings, closed_sai2):
+    raw = "  这是一个\r\n很长的工具组名字\x00还要继续  "
+    group = "这是一个很长的工具组名字还要继"
+    assert s.normalize_group_name(raw) == group and len(group) == 15
+    for brush in _numbered_brushes(2):
+        result = closed_sai2.install(_inst(settings), [brush], group_name=raw)
+        assert result.ok and "15 个字符" in result.message and f"「{group}」" in result.message
+    assert s.tool_groups(settings / "custool" / "nrm")[1:] == [(2, group, [(0, 8), (1, 9)])]
+
+
+def test_cross_group_copy_with_same_group_dedup(settings, closed_sai2):
+    inst = _inst(settings)
+    source = next(r for r in closed_sai2.list_brushes(inst) if r.name == "水彩笔").load()
+    result = closed_sai2.install(inst, [source], group_name="副本")
+    nrm = settings / "custool" / "nrm"
+    assert result.ok and result.files[0] == nrm / "8.saitdat"
+    assert (nrm / "8.saitdat").read_bytes() == (nrm / "1.saitdat").read_bytes()
+    before = _snapshot(nrm)
+    for name in ("基本", "副本"):
+        result = closed_sai2.install(inst, [source], group_name=name)
+        assert result.ok and "没有重复添加" in result.message and f"已在「{name}」组" in result.message
+    assert _snapshot(nrm) == before
+    assert s.export_brushes([source], settings, tools_dir=nrm).existing == [(1, "水彩笔")]
+
+
+def test_install_mixed_nested_tree_and_report_partial_read_errors(settings, closed_sai2, tmp_path, monkeypatch):
+    mixed = tmp_path / "mixed"
+    pkg1 = mixed / "package"
+    pkg2 = mixed / "nested" / "package"
+    tool_path = codec("sai2").write([Brush(name="一级包")], pkg1)[0]
+    codec("sai2").write([Brush(name="二级包")], pkg2)
+    loose = mixed / "loose.saitdat"
+    loose.write_bytes(WATER_TOOL.replace("水彩笔", "散装工具").encode("utf-8"))
+    (mixed / "custool" / "nrm").mkdir(parents=True)
+    _save_bmp(mixed / "brushfom" / "brshape" / "水彩洇染.bmp", _tip())
+    broken_tool = pkg2 / "custool" / "nrm" / "9.saitdat"
+    broken_tool.write_bytes(b"corrupt")
+    broken_sut = mixed / "broken.sut"
+    broken_sut.write_bytes(b"not sqlite")
+    sut_path = codec("csp").write([Brush(name="CSP混合")], mixed / "nested" / "csp.sut")[0]
+    shape = _save_bmp(mixed / "nested" / "loose-shape.bmp", _tip())
+    shape.with_suffix(".ini").write_text(SCATTER_INI_SJIS, encoding="utf-8")
+    ignored = mixed / "nested" / "bak" / "ignored.saitdat"
+    ignored.parent.mkdir()
+    ignored.write_bytes(WATER_TOOL.replace("水彩笔", "不应导入").encode("utf-8"))
+
+    read_tool = s.brush_from_tool
+    reads = []
+
+    def tracked_read(path, *args, **kwargs):
+        reads.append(path.resolve())
+        return read_tool(path, *args, **kwargs)
+
+    monkeypatch.setattr(s, "brush_from_tool", tracked_read)
+    inst = _inst(settings)
+    result = closed_sai2.install_files(inst, [mixed, pkg1, tool_path, loose, sut_path, shape.with_suffix(".ini")])
+    assert result.ok and "\n以下文件读取失败（未安装）：\n" in result.message
+    assert broken_tool.name in result.message and broken_sut.name in result.message
+    assert len(reads) == len(set(reads)) == 4
+    assert {r.name for r in closed_sai2.list_brushes(inst) if r.group.endswith(" / 导入笔刷")} == {
+        "一级包", "二级包", "散装工具", "CSP混合", "loose-shape",
+    }
+
+
+@pytest.mark.parametrize("group", ["新建", "基本"])
+def test_tab_write_failure_rolls_back_registration(settings, closed_sai2, monkeypatch, group):
+    nrm = settings / "custool" / "nrm"
+    sset = nrm / "_0.saitset"
+    if group == "基本":
+        sset.write_bytes(sset.read_bytes().replace(b"0=1\n", b"0=8\n"))
+    before = _snapshot(nrm)
+    replace = s.os.replace
+
+    def fail_tab_write(src, dst):
+        if dst == sset:
+            raise OSError("模拟工具组标签写入失败")
+        return replace(src, dst)
+
+    monkeypatch.setattr(s.os, "replace", fail_tab_write)
+    result = closed_sai2.install(_inst(settings), _numbered_brushes(2), group_name=group)
+    assert not result.ok and not result.files and "模拟工具组标签写入失败" in result.message
+    assert {k: v for k, v in _snapshot(nrm).items() if not k.startswith("brush-bridge-backups/")} == before
+
+
+def test_partial_tool_write_rolls_back_entire_export_batch(settings, monkeypatch):
+    nrm = settings / "custool" / "nrm"
+    before = _snapshot(nrm)
+    open_path = Path.open
+
+    @contextmanager
+    def inject_failure(path, mode="r", *args, **kwargs):
+        with open_path(path, mode, *args, **kwargs) as fh:
+            if path == nrm / "9.saitdat" and mode == "xb":
+                def write_partial(_data):
+                    fh.write(b"partial")
+                    raise OSError("模拟第二个工具写入失败")
+
+                yield SimpleNamespace(write=write_partial)
+            else:
+                yield fh
+
+    monkeypatch.setattr(Path, "open", inject_failure)
+    with pytest.raises(OSError, match="模拟第二个工具写入失败"):
+        s.export_brushes(_numbered_brushes(3), settings, tools_dir=nrm, first_id=8)
+    assert _snapshot(nrm) == before
+
+
+def test_install_rechecks_running_and_rolls_back_before_registration(settings, monkeypatch):
+    adapter = app("sai2")
+    running = iter((False, True))
+    monkeypatch.setattr(adapter, "is_running", lambda inst: next(running))
+    before = _snapshot(settings)
+    [brush] = _numbered_brushes(1)
+    result = adapter.install(_inst(settings), [brush, brush])
+    assert not result.ok and result.needs_app_closed and not result.files
+    assert result.message.startswith("注意：SAI2 当前正在运行，自定义工具尚未写入")
+    assert "没有重复添加" not in result.message
+    assert _snapshot(settings) == before
+
+
+def test_install_warns_when_normal_tool_folder_is_missing(settings, closed_sai2):
+    shutil.rmtree(settings / "custool" / "nrm")
+    result = closed_sai2.install(_inst(settings), _numbered_brushes(1))
+    assert not result.ok and "custool\\nrm" in result.message and "启动并关闭一次 SAI2" in result.message
+
+
+def test_same_second_backups_keep_snapshots_in_creation_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(system.time, "strftime", lambda *_: "20261211-121212")
+    path = tmp_path / "_0.saitset"
+    snapshots = []
+    for i in range(1, 13):
+        path.write_bytes(bytes([i]))
+        snapshots.append(system.backup(path, keep=12))
+    assert len(set(snapshots)) == 12
+    assert [p.read_bytes() for p in snapshots] == [bytes([i]) for i in range(1, 13)]
+    assert snapshots[1].name == "_0.20261211-121212-2.saitset"
+    path.write_bytes(b"latest")
+    latest = system.backup(path, keep=10)
+    assert latest.read_bytes() == b"latest"
+    assert sorted(p.read_bytes() for p in latest.parent.iterdir()) == [bytes([i]) for i in range(4, 13)] + [b"latest"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 process snapshot")
+def test_process_running_uses_live_snapshot_without_subprocess(monkeypatch):
+    def unexpected_tasklist(*_args, **_kwargs):
+        pytest.fail("The native snapshot should not launch tasklist")
+
+    monkeypatch.setattr(system.subprocess, "run", unexpected_tasklist)
+    assert system.process_running(sys.executable)
+    states = iter((["sai2.exe"], []))
+    monkeypatch.setattr(system, "_snapshot_process_names", lambda: next(states))
+    assert system.process_running(r"C:\Apps\SAI2\SAI2.EXE")
+    assert not system.process_running("sai2.exe")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 process snapshot")
+def test_process_running_falls_back_to_tasklist_csv(monkeypatch):
+    def fail_snapshot():
+        raise OSError("snapshot failed")
+
+    def run(command, **options):
+        assert command == ["tasklist", "/FO", "CSV", "/NH"] and options["timeout"] > 0
+        return SimpleNamespace(stdout='"SAI2.EXE","10","Console","1","30,000 K"\n')
+
+    monkeypatch.setattr(system, "_snapshot_process_names", fail_snapshot)
+    monkeypatch.setattr(system.subprocess, "run", run)
+    assert system.process_running("sai2.exe")
+    assert not system.process_running("other.exe")
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    from PySide6.QtWidgets import QApplication
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("QT_QPA_PLATFORM", "offscreen")
+        yield QApplication.instance() or QApplication([])
+
+
+@pytest.mark.parametrize("action", ["import_files", "copy_selected"])
+@pytest.mark.parametrize("running", [True, False])
+def test_utility_page_routes_install_result_and_selects_group(settings, qapp, monkeypatch, action, running):
+    from PySide6.QtCore import QCoreApplication, QEvent, QSettings
+    from brush_bridge.gui import app as gui
+
+    inst = _inst(settings)
+    adapter = app("sai2")
+    monkeypatch.setattr(adapter, "is_running", lambda inst: running)
+    monkeypatch.setattr(gui, "app_install_from_exe", lambda path: inst)
+    test_settings = QSettings(str(settings.parent / "utility-test.ini"), QSettings.Format.IniFormat)
+    monkeypatch.setattr(gui, "QSettings", lambda *_: test_settings)
+    page = gui.UtilityPage(SimpleNamespace(busy=lambda _: None, idle=lambda: None))
+    page._load_sai2()
+    assert page.group_name.maxLength() == 15
+    page.group_name.setText("测试分组")
+    warnings, success, scrolled = [], [], []
+    monkeypatch.setattr(gui.QMessageBox, "warning", lambda _page, title, message: warnings.append((title, message)))
+    monkeypatch.setattr(gui, "result_dialog", lambda _page, ok, message, files: success.append((ok, message, files)))
+    monkeypatch.setattr(gui.QListWidget, "scrollToItem", lambda _widget, item: scrolled.append(item.text()))
+    buttons = (page.browse_button, page.detect_button, page.load_button, page.import_folder_button,
+               page.import_files_button, page.export_button, page.install_button)
+
+    def run_install(work, done, _failed):
+        assert not any(button.isEnabled() for button in buttons)
+        result = work()
+        assert result.ok and result.needs_app_closed == running
+        done(result)
+        assert all(button.isEnabled() for button in buttons)
+
+    monkeypatch.setattr(gui, "run_bg", run_install)
+    if action == "import_files":
+        pkg = settings.parent / "import"
+        codec("sai2").write(_brushes()[:2], pkg)
+        page._import_sai2_paths([pkg])
+        expected = "测试形状"
+    else:
+        assert page._selected_ref().name == "水彩笔"
+        page._install_selected()
+        expected = "水彩笔"
+
+    if running:
+        assert not success and not scrolled and len(warnings) == 1
+        assert warnings[0][0] == "请先关闭 SAI2（自定义工具尚未写入）"
+        assert warnings[0][1].startswith("注意：SAI2 当前正在运行")
+    else:
+        assert not warnings and len(success) == 1 and success[0][0]
+        assert page._selected_ref().name == expected and page._selected_ref().group.endswith(" / 测试分组")
+        assert scrolled == [f"[测试分组] {expected}"]
+    page.close()
+    page.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
 

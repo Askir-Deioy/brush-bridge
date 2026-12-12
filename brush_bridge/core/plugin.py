@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import importlib
 import logging
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from functools import partial, wraps
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -127,6 +129,8 @@ class AppAdapter(ABC):
 _CODECS: dict[str, FormatCodec] = {}
 _APPS: dict[str, AppAdapter] = {}
 _loaded = False
+_builtins_loaded = False
+_registry_lock = threading.RLock()
 
 PLUGIN_MODULES = [
     "brush_bridge.formats.brushpkg",
@@ -151,46 +155,122 @@ PLUGIN_MODULES = [
 ]
 
 
+def _read_preserved(read, path):
+    from .storage import seal_source
+    cache: dict[str, bytes | None] = {}
+    return [seal_source(b, snapshot_cache=cache) for b in read(path)]
+
+
+def _write_preserved(write, brushes, out_path, **options):
+    from .storage import fingerprint, prepare_export
+    prepared = [prepare_export(b) if b.source.fingerprint and b.source.fingerprint != fingerprint(b) else b
+                for b in brushes]
+    return write(prepared, out_path, **options)
+
+
 def register_codec(cls):
-    from functools import wraps
     original_read = cls.read
+
     @wraps(original_read)
     def read_preserved(self, path):
-        from .storage import seal_source
-        cache: dict[str, bytes | None] = {}
-        return [seal_source(b, snapshot_cache=cache) for b in original_read(self, path)]
+        return _read_preserved(partial(original_read, self), path)
+
+    read_preserved._source_preserved = True
     cls.read = read_preserved
     if cls.can_write and cls.id != "brushpkg":
         original_write = cls.write
+
         @wraps(original_write)
         def write_preserved(self, brushes, out_path, **options):
-            from .storage import fingerprint, prepare_export
-            prepared = [prepare_export(b) if b.source.fingerprint and b.source.fingerprint != fingerprint(b) else b
-                        for b in brushes]
-            return original_write(self, prepared, out_path, **options)
+            return _write_preserved(partial(original_write, self), brushes, out_path, **options)
+
+        write_preserved._source_preserved = True
         cls.write = write_preserved
-    _CODECS[cls.id] = cls()
+    register_codec_instance(cls(), replace=True)
     return cls
 
 
 def register_app(cls):
-    _APPS[cls.id] = cls()
+    register_app_instance(cls(), replace=True)
     return cls
+
+
+def register_codec_instance(inst: FormatCodec, *, replace: bool = False) -> None:
+    with _registry_lock:
+        if not inst.id:
+            raise ValueError("格式编解码器缺少 ID")
+        if not replace and inst.id in _CODECS:
+            raise ValueError(f"格式编解码器已存在：{inst.id}")
+        if not getattr(inst.read, "_source_preserved", False):
+            inst.read = wraps(inst.read)(partial(_read_preserved, inst.read))
+            inst.read._source_preserved = True
+        if inst.can_write and inst.id != "brushpkg" and not getattr(inst.write, "_source_preserved", False):
+            inst.write = wraps(inst.write)(partial(_write_preserved, inst.write))
+            inst.write._source_preserved = True
+        _CODECS[inst.id] = inst
+
+
+def unregister_codec(codec_id: str) -> None:
+    with _registry_lock:
+        _CODECS.pop(codec_id, None)
+
+
+def _unregister_codec_instance(codec_id: str, inst: FormatCodec) -> None:
+    with _registry_lock:
+        if _CODECS.get(codec_id) is inst:
+            unregister_codec(codec_id)
+
+
+def register_app_instance(inst: AppAdapter, *, replace: bool = False) -> None:
+    with _registry_lock:
+        if not inst.id:
+            raise ValueError("绘画软件适配器缺少 ID")
+        if not replace and inst.id in _APPS:
+            raise ValueError(f"绘画软件适配器已存在：{inst.id}")
+        _APPS[inst.id] = inst
+
+
+def unregister_app(app_id: str) -> None:
+    with _registry_lock:
+        _APPS.pop(app_id, None)
+
+
+def _unregister_app_instance(app_id: str, inst: AppAdapter) -> None:
+    with _registry_lock:
+        if _APPS.get(app_id) is inst:
+            unregister_app(app_id)
+
+
+def _load_builtin_plugins() -> None:
+    global _builtins_loaded
+    with _registry_lock:
+        if _builtins_loaded:
+            return
+        _builtins_loaded = True
+        for mod in PLUGIN_MODULES:
+            try:
+                importlib.import_module(mod)
+            except ModuleNotFoundError as exc:
+                if exc.name != mod:
+                    log.exception("plugin %s failed", mod)
+            except Exception:
+                log.exception("plugin %s failed", mod)
 
 
 def load_plugins() -> None:
     global _loaded
     if _loaded:
         return
-    _loaded = True
-    for mod in PLUGIN_MODULES:
-        try:
-            importlib.import_module(mod)
-        except ModuleNotFoundError as e:
-            if e.name != mod:
-                log.exception("plugin %s failed", mod)
-        except Exception:  # a broken plugin must never break the whole app
-            log.exception("plugin %s failed", mod)
+    with _registry_lock:
+        if _loaded:
+            return
+        _loaded = True
+        _load_builtin_plugins()
+
+    from .patches import load_patches, safe_mode_enabled
+
+    if not safe_mode_enabled():
+        load_patches()
 
 
 def codecs() -> list[FormatCodec]:

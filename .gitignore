@@ -13,6 +13,7 @@ tests/fixtures/downloaded/
 packaging/launcher.py
 packaging/cli_launcher.py
 .cache/
+/patches/
 node_modules/
 examples/verification/routes/
 examples/verification/sources/

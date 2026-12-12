@@ -18,10 +18,13 @@ import copy
 import hashlib
 import io
 import logging
+import os
 import re
+import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import numpy as np
 from PIL import Image
@@ -80,6 +83,15 @@ SETTINGS_LAYOUT_BUILD = FEATURE_BUILD["custool"]
 TEXTURE_SIZE = 512
 MAX_SHAPE_SIDE = 1024
 
+# Native limits verified for SAI2 2020-06-17 x64.
+MAX_GROUP_SLOTS = 1000
+MAX_TOOL_GROUPS = 100
+MAX_GROUP_ID = 255
+MAX_TOOL_ID = 65535
+MAX_CATEGORY_TOOLS = 10000
+MAX_GROUP_NAME_CHARS = 15
+TOOL_GRID_COLUMNS = 4
+
 
 def build_date(text: str) -> Optional[str]:
     """Extract a SAI2 build date ``YYYY-MM-DD`` from a version string / history line."""
@@ -98,6 +110,42 @@ def default_settings_dir() -> Path:
 # ---------------------------------------------------------------------------------------------
 # Text helpers
 # ---------------------------------------------------------------------------------------------
+def _is_ascii_uint(value: Any) -> bool:
+    s = str(value).strip()
+    return bool(s) and s.isascii() and s.isdigit()
+
+
+def _bounded_ascii_uint(value: Any, maximum: int) -> Optional[int]:
+    if not _is_ascii_uint(value):
+        return None
+    digits = str(value).strip().lstrip("0") or "0"
+    if len(digits) <= len(str(maximum)):
+        number = int(digits)
+        if number <= maximum:
+            return number
+    return None
+
+
+def normalize_group_name(name: str) -> str:
+    clean = "".join(c for c in name if unicodedata.category(c) not in {"Cc", "Cs", "Zl", "Zp"}).strip()
+    # SAI2 stores the name in 16 wchar_t, including the trailing NUL.
+    return clean.encode("utf-16-le")[:2 * MAX_GROUP_NAME_CHARS].decode("utf-16-le", "ignore").rstrip()
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as fh:
+            tmp = Path(fh.name)
+            fh.write(data)
+            fh.flush()
+        os.replace(tmp, path)
+    except Exception:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        raise
+
+
 def decode_text(data: bytes) -> str:
     """SAI2 text files are UTF-8; INI files from Japanese packs may be Shift-JIS, Chinese ones GBK."""
     if data.startswith(b"\xef\xbb\xbf"):
@@ -199,7 +247,7 @@ Entry = tuple[str, str, Any]  # (key, type letter or "" for plain "a=b" index li
 Section = list[Entry]
 
 
-def parse_sait(text: str) -> list[Section]:
+def parse_sait(text: str, *, preserve_index_values: bool = False) -> list[Section]:
     sections: list[Section] = [[]]
     for line in text.replace("\r\n", "\n").split("\n"):
         if line == "--EOF--":
@@ -213,7 +261,10 @@ def parse_sait(text: str) -> list[Section]:
         m = re.match(r"^([A-Z]):(.*)$", rest, re.S)
         if m:
             t, v = m.group(1), m.group(2)
-            sections[-1].append((key, t, _parse_int(v) if t == "I" else v))
+            # Validate group and tab indices against the original digits, before int() coerces them.
+            if t == "I" and not (preserve_index_values and len(sections) == 2):
+                v = _parse_int(v)
+            sections[-1].append((key, t, v))
         else:
             sections[-1].append((key, "", rest))
     if not sections[-1]:
@@ -252,35 +303,69 @@ def sait_set(sec: Section, key: str, value: Any, t: str = "I") -> None:
 
 
 def read_sait(path: Path) -> list[Section]:
-    return parse_sait(decode_text(Path(path).read_bytes()))
+    path = Path(path)
+    return parse_sait(decode_text(path.read_bytes()),
+                      preserve_index_values=path.suffix.lower() in {".saitgrp", ".saitset"})
+
+
+def _index_section(sections: list[Section]) -> Section:
+    return sections[1] if len(sections) > 1 else []
+
+
+def _indexed_ids(section: Section, size: int, max_id: int) -> dict[int, int]:
+    indexed = {}
+    for key, _type, value in section:
+        index = _bounded_ascii_uint(key, size - 1)
+        number = _bounded_ascii_uint(value, max_id)
+        if index is not None and number:
+            indexed.setdefault(index, number)
+    return dict(sorted(indexed.items()))
+
+
+def _group_files(cat_dir: Path) -> dict[int, Path]:
+    files = {}
+    for path in sorted(cat_dir.glob("_*.saitgrp"), key=lambda p: (len(p.stem), p.name)):
+        gid = _bounded_ascii_uint(path.stem[1:], MAX_GROUP_ID)
+        if gid and path.is_file():
+            files.setdefault(gid, path)
+    return files
+
+
+def _tab_indices(section: Section) -> dict[int, int]:
+    seen = set()
+    tabs = {}
+    for index, gid in _indexed_ids(section, MAX_TOOL_GROUPS, MAX_GROUP_ID).items():
+        if gid not in seen:
+            tabs[index] = gid
+            seen.add(gid)
+    return tabs
+
+
+def saitset_group_ids(cat_dir: Path) -> set[int]:
+    """Reserve valid group IDs referenced by the tab file, including missing groups."""
+    sset = Path(cat_dir) / "_0.saitset"
+    if not sset.is_file():
+        return set()
+    return {
+        gid for key, _type, value in _index_section(read_sait(sset))
+        if _is_ascii_uint(key) and (gid := _bounded_ascii_uint(value, MAX_GROUP_ID))
+    }
 
 
 def tool_groups(cat_dir: Path) -> list[tuple[int, str, list[tuple[int, int]]]]:
     """Groups of a custool category folder: [(group id, name, [(slot, tool id), ...])] in tab order."""
     cat_dir = Path(cat_dir)
-    order: list[int] = []
     sset = cat_dir / "_0.saitset"
-    if sset.is_file():
-        secs = read_sait(sset)
-        if len(secs) > 1:
-            for k, _t, v in sorted(secs[1], key=lambda e: _parse_int(e[0]) if str(e[0]).isdigit() else 0):
-                if str(v).strip().isdigit():
-                    order.append(int(v))
+    order = list(_tab_indices(_index_section(read_sait(sset))).values()) if sset.is_file() else []
     groups: dict[int, tuple[str, list[tuple[int, int]]]] = {}
-    for f in cat_dir.glob("_*.saitgrp"):
-        m = re.fullmatch(r"_(\d+)", f.stem)
-        if not m:
-            continue
+    for gid, f in _group_files(cat_dir).items():
         try:
             secs = read_sait(f)
         except OSError:
             continue
         name = str(sait_values(secs[0]).get("name", "")) if secs else ""
-        slots = []
-        for k, _t, v in (secs[1] if len(secs) > 1 else []):
-            if str(k).isdigit() and str(v).strip().isdigit():
-                slots.append((int(k), int(v)))
-        groups[int(m.group(1))] = (name, sorted(slots))
+        slots = _indexed_ids(_index_section(secs), MAX_GROUP_SLOTS, MAX_TOOL_ID)
+        groups[gid] = (name, list(slots.items()))
     ordered = [g for g in order if g in groups] + sorted(g for g in groups if g not in order)
     return [(g, groups[g][0], groups[g][1]) for g in ordered]
 
@@ -591,18 +676,20 @@ def brush_from_asset(path: Path, kind: Optional[str] = None, asset: Optional[Ass
 
 
 def brush_from_tool(path: Path, sections: Optional[list[Section]] = None, roots: Optional[list[Path]] = None,
-                    group: str = "", cache: Optional[dict] = None) -> Optional[Brush]:
+                    group: str = "", cache: Optional[dict] = None, *, strict: bool = False) -> Optional[Brush]:
     """Convert a custom tool preset to a model brush (None for non-painting tools)."""
     path = Path(path)
     sections = sections if sections is not None else read_sait(path)
     roots = roots if roots is not None else _resolve_roots(path)
     cache = cache if cache is not None else {}
-    if not sections:
-        return None
-    hdr = sait_values(sections[0])
+    hdr = sait_values(sections[0]) if sections else {}
     tid = str(hdr.get("tidstr", ""))
     params = next((sait_values(s) for s in sections[1:] if any(k == "cursize" for k, _t, _v in s)), None)
-    if params is None or tid in NON_PAINT_TOOLS:
+    if tid in NON_PAINT_TOOLS:
+        return None
+    if strict and (not tid or params is None):
+        raise ValueError("SAI2 工具文件缺少工具类型或笔刷参数。")
+    if params is None:
         return None
 
     def asset(kind: str, name: str) -> Optional[Asset]:
@@ -696,7 +783,11 @@ def brush_from_tool(path: Path, sections: Optional[list[Section]] = None, roots:
 
 
 def _tool_files(cat_dir: Path) -> list[Path]:
-    return sorted(Path(cat_dir).glob("*.saitdat"), key=lambda f: (0, int(f.stem)) if f.stem.isdigit() else (1, 0))
+    return sorted(Path(cat_dir).glob("*.saitdat"), key=lambda f: _file_tool_id(f) or MAX_TOOL_ID + 1)
+
+
+def _file_tool_id(path: Path) -> int:
+    return _bounded_ascii_uint(path.stem, MAX_TOOL_ID) or 0
 
 
 def _package_tool_files(root: Path) -> list[Path]:
@@ -709,23 +800,46 @@ def _package_tool_files(root: Path) -> list[Path]:
     return _tool_files(root)
 
 
-def read_settings(root: Path, categories: tuple[str, ...] = ("nrm", "ink")) -> list[Brush]:
+def read_settings(root: Path, categories: tuple[str, ...] = ("nrm", "ink"), *,
+                  errors: Optional[list[str]] = None, seen_files: Optional[set[Path]] = None) -> list[Brush]:
     """All painting tools of a settings folder / package plus the shapes no tool refers to."""
     root = Path(root)
     roots = [root, *[r for r in _resolve_roots(root) if r != root]]
     cache: dict = {}
     out: list[Brush] = []
+
+    def should_read(path: Path) -> bool:
+        if seen_files is None:
+            return True
+        resolved = path.resolve()
+        if resolved in seen_files:
+            return False
+        seen_files.add(resolved)
+        return True
+
     for cat in categories:
         d = root / "custool" / cat
-        files = _tool_files(d) if d.is_dir() else (_package_tool_files(root) if cat == categories[0] else [])
+        files = _tool_files(d)
+        if cat == categories[0]:
+            files += _package_tool_files(root)
         if not files:
             continue
-        groups = tool_group_names(d) if d.is_dir() else {}
+        try:
+            groups = tool_group_names(d) if d.is_dir() else {}
+        except OSError as exc:
+            if errors is None:
+                raise
+            errors.append(f"{d / '_0.saitset'}：{exc}")
+            groups = {}
         for f in files:
+            if not should_read(f):
+                continue
             try:
-                gid = int(f.stem) if f.stem.isdigit() else -1
-                b = brush_from_tool(f, roots=roots, group=groups.get(gid, ""), cache=cache)
-            except Exception:
+                group = groups.get(_file_tool_id(f), "") if f.parent == d else ""
+                b = brush_from_tool(f, roots=roots, group=group, cache=cache, strict=errors is not None)
+            except Exception as exc:
+                if errors is not None:
+                    errors.append(f"{f}：{exc}")
                 log.exception("SAI2 tool %s", f)
                 continue
             if b:
@@ -734,10 +848,12 @@ def read_settings(root: Path, categories: tuple[str, ...] = ("nrm", "ink")) -> l
     for kind in ("scatter", "brshape"):
         for d in asset_dirs(root, kind):
             for f in sorted(d.glob("*.bmp")) if d.is_dir() else []:
-                if (kind, f.stem) not in used:
+                if should_read(f) and (kind, f.stem) not in used:
                     try:
                         out.append(brush_from_asset(f, kind))
-                    except Exception:
+                    except Exception as exc:
+                        if errors is not None:
+                            errors.append(f"{f}：{exc}")
                         log.exception("SAI2 shape %s", f)
     return out
 
@@ -928,19 +1044,79 @@ class AssetWriter:
         return name
 
 
+def _used_tool_ids(cat_dir: Path) -> set[int]:
+    ids = {tid for folder in (cat_dir, cat_dir / "bak") for f in folder.glob("*.sait*")
+           if f.is_file() and (tid := _file_tool_id(f))}
+    ids.update(tid for _gid, _name, slots in tool_groups(cat_dir) for _slot, tid in slots)
+    return ids
+
+
+def _available_tool_ids(used: set[int], start: int) -> Iterator[int]:
+    for candidates in (range(start, MAX_TOOL_ID + 1), range(1, start)):
+        for tid in candidates:
+            if tid not in used:
+                yield tid
+
+
+def _next_tool_id(used: set[int]) -> int:
+    start = max(used, default=0) + 1
+    if start <= MAX_TOOL_ID:
+        return start
+    tid = next(_available_tool_ids(used, 1), None)
+    if tid is None:
+        raise ValueError(f"SAI2 自定义工具编号已用完（1 至 {MAX_TOOL_ID}）。")
+    return tid
+
+
 def next_tool_id(cat_dir: Path) -> int:
-    ids = [int(f.stem) for d in (Path(cat_dir), Path(cat_dir) / "bak") if d.is_dir()
-           for f in d.glob("*.sait*") if f.stem.isdigit()]
-    return max(ids, default=0) + 1
+    return _next_tool_id(_used_tool_ids(Path(cat_dir)))
 
 
-def export_brushes(brushes: list[Brush], root: Path, *, tools_dir: Optional[Path] = None, first_id: int = 1,
-                   prefer_native: bool = True, legacy: bool = False) -> ExportResult:
+def allocate_tool_ids(cat_dir: Path, count: int, first_id: Optional[int] = None) -> list[int]:
+    if count < 0:
+        raise ValueError("要分配的 SAI2 工具数量不能为负数。")
+    if not count:
+        return []
+    cat_dir = Path(cat_dir)
+    active_tool_count = sum(f.is_file() and bool(_file_tool_id(f)) for f in cat_dir.glob("*.saitdat"))
+    if active_tool_count + count > MAX_CATEGORY_TOOLS:
+        raise ValueError(f"SAI2 每个工具类别最多容纳 {MAX_CATEGORY_TOOLS} 个自定义工具。"
+                         f"当前有 {active_tool_count} 个，无法再添加 {count} 个。")
+    used = _used_tool_ids(cat_dir)
+    start = _next_tool_id(used) if first_id is None else first_id
+    if start < 1:
+        raise ValueError("SAI2 自定义工具编号必须从 1 或更大的整数开始。")
+    available = _available_tool_ids(used, start if start <= MAX_TOOL_ID else 1)
+    ids = []
+    for _ in range(count):
+        tid = next(available, None)
+        if tid is None:
+            raise ValueError(f"SAI2 剩余自定义工具编号不足（1 至 {MAX_TOOL_ID}）。")
+        ids.append(tid)
+    return ids
+
+
+def export_brushes(brushes: list[Brush], root: Path, *, tools_dir: Optional[Path] = None,
+                   first_id: Optional[int] = 1, prefer_native: bool = True, legacy: bool = False,
+                   dedup_group: Optional[str] = None) -> ExportResult:
     """Write the assets of ``brushes`` into ``root`` and (if ``tools_dir``) one .saitdat per brush."""
     res = ExportResult()
     aw = AssetWriter(root, legacy)
-    next_id = first_id
-    known: Optional[dict[bytes, int]] = None
+    pending: dict[bytes, str] = {}
+    duplicates: list[tuple[bytes, str]] = []
+    known: dict[bytes, int] = {}
+    if tools_dir is not None:
+        groups = tool_groups(tools_dir)
+        if dedup_group is not None:
+            group = normalize_group_name(dedup_group) or "导入笔刷"
+            target = next((g for g in groups if normalize_group_name(g[1]) == group), None)
+            groups = [target] if target is not None else []
+        registered = dict.fromkeys(tid for _gid, _name, slots in groups for _slot, tid in slots)
+        for tid in registered:
+            try:
+                known.setdefault((tools_dir / f"{tid}.saitdat").read_bytes(), tid)
+            except OSError:
+                pass
     for b in brushes:
         nat = b.source.native if b.source.format == "sai2" else {}
         nat_assets: dict[str, Asset] = nat.get("sai2_assets") or {}
@@ -999,83 +1175,144 @@ def export_brushes(brushes: list[Brush], root: Path, *, tools_dir: Optional[Path
         if tools_dir is None:
             continue
         data = dump_sait(sections).encode("utf-8")
-        if known is None:
-            known = {}
-            if tools_dir.is_dir():
-                registered = {t for _g, _n, slots in tool_groups(tools_dir) for _s, t in slots}
-                for t in registered:
-                    try:
-                        known.setdefault((tools_dir / f"{t}.saitdat").read_bytes(), t)
-                    except OSError:
-                        pass
-        if data in known:
-            res.existing.append((known[data], b.name))
-            continue
+        if data in known or data in pending:
+            duplicates.append((data, b.name))
+        else:
+            pending[data] = b.name
+    if tools_dir is not None and pending:
+        ids = allocate_tool_ids(tools_dir, len(pending), first_id)
         tools_dir.mkdir(parents=True, exist_ok=True)
-        while (tools_dir / f"{next_id}.saitdat").exists():
-            next_id += 1
-        p = tools_dir / f"{next_id}.saitdat"
-        with open(p, "xb") as fh:
-            fh.write(data)
-        known[data] = next_id
-        res.tools.append((next_id, p, b.name))
-        res.files.append(p)
-        next_id += 1
-    res.files = aw.files + res.files
+        try:
+            for tid, (data, name) in zip(ids, pending.items()):
+                path = tools_dir / f"{tid}.saitdat"
+                with path.open("xb") as fh:
+                    res.tools.append((tid, path, name))
+                    fh.write(data)
+                known[data] = tid
+        except Exception:
+            for _tid, path, _name in res.tools:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    log.exception("Failed to roll back SAI2 tool %s", path)
+            raise
+    res.existing = [(known[data], name) for data, name in duplicates]
+    res.files = aw.files + [path for _tid, path, _name in res.tools]
     return res
 
 
-def register_tools(cat_dir: Path, tool_ids: list[int], group_name: str) -> tuple[list[Path], list[Path]]:
-    """Put tools into a custom tool group (created if needed). Returns (changed files, backups).
+@dataclass
+class RegisterResult:
+    changed: list[Path]
+    backups: list[Path]
+    group_id: int
+    group_name: str
+    slots: list[tuple[int, int]]
+    created_group: bool
 
-    Only call while SAI2 is closed: SAI2 rewrites custool on exit.
-    """
+
+def _id_entries(entries: dict[int, int]) -> Section:
+    return [(str(index), "", str(number)) for index, number in entries.items()]
+
+
+def _append_tab(sections: list[Section], tabs: dict[int, int], gid: int) -> bytes:
+    if len(tabs) >= MAX_TOOL_GROUPS:
+        raise ValueError(f"SAI2 每个工具类别最多容纳 {MAX_TOOL_GROUPS} 个工具组。")
+    index = max(tabs, default=-1) + 1
+    if index >= MAX_TOOL_GROUPS:
+        positions = {old: new for new, old in enumerate(tabs)}
+        current = sait_values(sections[0]).get("tabno")
+        if current in positions:
+            sait_set(sections[0], "tabno", positions[current])
+        tabs = dict(enumerate(tabs.values()))
+        index = len(tabs)
+    tabs[index] = gid
+    sections[1:] = [_id_entries(tabs), *sections[2:]]
+    return dump_sait(sections).encode("utf-8")
+
+
+def register_tools_detailed(cat_dir: Path, tool_ids: list[int], group_name: str) -> RegisterResult:
+    """Register tools and return their assigned slots. Call only while SAI2 is closed."""
     cat_dir = Path(cat_dir)
-    changed: list[Path] = []
+    group_name = normalize_group_name(group_name) or "导入笔刷"
+    if any(not isinstance(tid, int) or not 1 <= tid <= MAX_TOOL_ID for tid in tool_ids):
+        raise ValueError(f"SAI2 自定义工具编号必须在 1 至 {MAX_TOOL_ID} 之间。")
     backups: list[Path] = []
     groups = tool_groups(cat_dir)
-    target = next((g for g in groups if g[1] == group_name), None)
+    target = next((g for g in groups if normalize_group_name(g[1]) == group_name), None)
+    group_files = _group_files(cat_dir)
     sset = cat_dir / "_0.saitset"
+    has_sset = sset.is_file()
+    set_sections = read_sait(sset) if has_sset else []
+    tabs = _tab_indices(_index_section(set_sections))
     if target is not None:
         gid = target[0]
-        gpath = cat_dir / f"_{gid}.saitgrp"
+        gpath = group_files[gid]
         secs = read_sait(gpath)
         while len(secs) < 2:
             secs.append([])
-        start = max((s for s, _t in target[2]), default=-1) + 1
+        occupied = _indexed_ids(secs[1], MAX_GROUP_SLOTS, MAX_TOOL_ID)
+        if len(occupied) + len(tool_ids) > MAX_GROUP_SLOTS:
+            raise ValueError(f"SAI2 工具组「{group_name}」最多容纳 {MAX_GROUP_SLOTS} 个工具，剩余格子不足。")
+        start = max(occupied, default=-1) + 1
+        free_slots = (range(start, MAX_GROUP_SLOTS) if start + len(tool_ids) <= MAX_GROUP_SLOTS
+                      else (slot for slot in range(MAX_GROUP_SLOTS) if slot not in occupied))
+        slots = list(zip(free_slots, tool_ids))
+        occupied.update(slots)
+        secs[1] = _id_entries(dict(sorted(occupied.items())))
+        if str(sait_values(secs[0]).get("name", "")) != group_name:
+            sait_set(secs[0], "name", group_name, "U")
+        set_data = None
+        if has_sset and gid not in tabs.values():
+            set_data = _append_tab(set_sections or [[]], tabs, gid)
         backups.append(backup(gpath))
-        secs[1] += [(str(start + i), "", str(t)) for i, t in enumerate(tool_ids)]
-        gpath.write_bytes(dump_sait(secs).encode("utf-8"))
-        changed.append(gpath)
-        return changed, backups
-    existing = {
-        int(m.group(1))
-        for d in (cat_dir, cat_dir / "bak") if d.is_dir()
-        for f in d.glob("_*.saitgrp")
-        if (m := re.fullmatch(r"_(\d+)", f.stem))
-    }
-    if sset.is_file():
-        for _g, _n, _s in groups:
-            existing.add(_g)
+        if set_data is not None:
+            backups.append(backup(sset))
+        _write_bytes_atomic(gpath, dump_sait(secs).encode("utf-8"))
+        changed = [gpath]
+        if set_data is not None:
+            try:
+                _write_bytes_atomic(sset, set_data)
+            except Exception:
+                _write_bytes_atomic(gpath, backups[0].read_bytes())
+                raise
+            changed.append(sset)
+        return RegisterResult(changed, backups, gid, group_name, slots, False)
+
+    if len(set(group_files).union(tabs.values())) >= MAX_TOOL_GROUPS:
+        raise ValueError(f"SAI2 每个工具类别最多容纳 {MAX_TOOL_GROUPS} 个工具组。")
+    if len(tool_ids) > MAX_GROUP_SLOTS:
+        raise ValueError(f"SAI2 工具组「{group_name}」最多容纳 {MAX_GROUP_SLOTS} 个工具。")
+    existing = set(group_files).union(_group_files(cat_dir / "bak"), saitset_group_ids(cat_dir))
     gid = max(existing, default=0) + 1
+    if gid > MAX_GROUP_ID:
+        gid = next((g for g in range(1, MAX_GROUP_ID + 1) if g not in existing), 0)
+        if not gid:
+            raise ValueError(f"SAI2 工具组编号已用完（1 至 {MAX_GROUP_ID}）。")
     gpath = cat_dir / f"_{gid}.saitgrp"
     head: Section = [("vsbpos", "I", 0), ("name", "U", group_name), ("csrbid0", "I", 0), ("csrbid1", "I", 0),
                      ("csrbid2", "I", 0)]
-    with open(gpath, "xb") as fh:
-        fh.write(dump_sait([head, [(str(i), "", str(t)) for i, t in enumerate(tool_ids)]]).encode("utf-8"))
-    changed.append(gpath)
-    if sset.is_file():
-        secs = read_sait(sset)
+    slots = list(enumerate(tool_ids))
+    set_sections = set_sections or [[("curgid", "I", gid), ("tabno", "I", 0), ("newgid", "I", 0)]]
+    set_data = _append_tab(set_sections, tabs, gid)
+    if has_sset:
         backups.append(backup(sset))
-    else:
-        secs = [[("curgid", "I", gid), ("tabno", "I", 0), ("newgid", "I", 0)]]
-    while len(secs) < 2:
-        secs.append([])
-    idx = max((int(k) for k, _t, _v in secs[1] if str(k).isdigit()), default=-1) + 1
-    secs[1].append((str(idx), "", str(gid)))
-    sset.write_bytes(dump_sait(secs).encode("utf-8"))
-    changed.append(sset)
-    return changed, backups
+    created = False
+    try:
+        with gpath.open("xb") as fh:
+            created = True
+            fh.write(dump_sait([head, _id_entries(dict(slots))]).encode("utf-8"))
+        _write_bytes_atomic(sset, set_data)
+    except Exception:
+        if created:
+            gpath.unlink(missing_ok=True)
+        raise
+    return RegisterResult([gpath, sset], backups, gid, group_name, slots, True)
+
+
+def register_tools(cat_dir: Path, tool_ids: list[int], group_name: str) -> tuple[list[Path], list[Path]]:
+    result = register_tools_detailed(cat_dir, tool_ids, group_name)
+    return result.changed, result.backups
 
 
 README_TEXT = """SAI2 笔刷包（由 brush-bridge 生成）
@@ -1236,8 +1473,7 @@ class Sai2Codec(FormatCodec):
             return read_settings(path)
         ext = path.suffix.lower()
         if ext == ".saitdat":
-            b = brush_from_tool(path, group=tool_group_names(path.parent).get(
-                int(path.stem) if path.stem.isdigit() else -1, ""))
+            b = brush_from_tool(path, group=tool_group_names(path.parent).get(_file_tool_id(path), ""))
             return [b] if b else []
         if ext == ".ini":
             path = path.with_suffix(".bmp")
@@ -1310,7 +1546,7 @@ def list_settings(root: Path, include_textures: bool = True) -> list[BrushRef]:
         order = {tid: (gi, slot) for gi, (_g, _n, slots) in enumerate(groups) for slot, tid in slots}
         names = tool_group_names(d) if d.is_dir() else {}
         has_groups = bool(groups)
-        for f in sorted(files, key=lambda f: order.get(int(f.stem) if f.stem.isdigit() else -1, (999, 0))):
+        for f in sorted(files, key=lambda f: order.get(_file_tool_id(f), (MAX_TOOL_GROUPS, 0))):
             try:
                 secs = read_sait(f)
             except OSError:
@@ -1319,7 +1555,7 @@ def list_settings(root: Path, include_textures: bool = True) -> list[BrushRef]:
             tid = str(hdr.get("tidstr", ""))
             if tid in NON_PAINT_TOOLS or not any(k == "cursize" for s in secs[1:] for k, _t, _v in s):
                 continue
-            gid = int(f.stem) if f.stem.isdigit() else -1
+            gid = _file_tool_id(f)
             group = names.get(gid, "")
             label = str(hdr.get("name") or "").strip() or TOOL_LABELS.get(tid, tid)
 

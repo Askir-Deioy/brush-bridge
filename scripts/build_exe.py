@@ -52,6 +52,8 @@ def main() -> int:
         "--name", "BrushBridge",
         "--icon", str(ROOT / "packaging" / "icon.ico"),
         "--collect-submodules", "brush_bridge",
+        "--hidden-import", "PIL.ImageGrab",
+        "--hidden-import", "ipaddress",
         "--add-data", f"{ROOT / 'brush_bridge' / 'gui' / 'icon.png'};brush_bridge/gui",
         "--add-data", f"{ROOT / 'brush_bridge' / 'formats' / 'csp_material_template.json'};brush_bridge/formats",
     ]

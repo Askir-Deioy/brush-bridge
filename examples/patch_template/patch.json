@@ -1,0 +1,13 @@
+{
+  "id": "com.brushbridge.example-template",
+  "name": "Brush Bridge 补丁模板",
+  "version": "1.0.0",
+  "api_version": "1",
+  "entry": "plugin.py",
+  "author": "Brush Bridge contributors",
+  "license": "MIT",
+  "description": "演示导出钩子、CSP 桥接生命周期、回环 IPC 和延迟创建的工具卡片。",
+  "target_apps": ["csp"],
+  "capabilities": ["brush_transform", "app_bridge", "ipc", "utility_card"],
+  "permissions": ["patch_storage", "loopback_ipc"]
+}

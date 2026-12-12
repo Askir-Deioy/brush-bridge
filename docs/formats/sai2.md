@@ -222,8 +222,12 @@ How each model brush is written (`choose_mode`):
   kept only for SAI2 → SAI2 round trips.
 - `texcat=1` (seen in some default tools) has an unknown meaning. It is read like 2.
 - The sign of `scatwth` (width vs. height) and the unit of `scatsiz` are unverified.
-- SAI2 has a limit on the number of custom tools ("Number of custom tools is reached to limit");
-  the exact number is unknown.
+- SAI2 custom tool limits (verified against `sai2.exe` build 2020-06-17 x64):
+  - `1000` slots per group (`0..999`, displayed in a `4`-column grid),
+  - `100` tool groups per category (`0..99` in `_0.saitset`),
+  - group IDs `1..255`, tool IDs `1..65535`, and `10000` tools per category,
+  - group names are truncated by SAI2 to `15` UTF-16 code units (`wchar_t[16]` including NUL).
+  Brush Bridge enforces these bounds, compacts slots/tabs when needed, wraps IDs within valid ranges, normalizes group names, writes `.saitgrp`/`.saitset` atomically, and rolls back on failure.
 - `settings2.ssd` and `sai2.ini` are not read or written. Shape-layer tools (`custool\shp`) are
   not converted.
 - `system.backup()` puts its copies in `custool\nrm\brush-bridge-backups\`. SAI2 already keeps a

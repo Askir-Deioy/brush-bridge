@@ -1,6 +1,8 @@
 """Windows/system helpers: installed-program lookup, process checks, backups."""
 from __future__ import annotations
 
+import csv
+import ntpath
 import os
 import re
 import shutil
@@ -100,28 +102,79 @@ def file_version(exe: Path) -> str:
     return f"{fi.pvMS >> 16}.{fi.pvMS & 0xFFFF}.{fi.pvLS >> 16}"
 
 
-def _process_paths() -> list[str]:
+def _snapshot_process_names() -> list[str]:
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * wintypes.MAX_PATH),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snapshot = kernel32.CreateToolhelp32Snapshot
+    snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    snapshot.restype = wintypes.HANDLE
+    first = kernel32.Process32FirstW
+    advance = kernel32.Process32NextW
+    first.argtypes = advance.argtypes = (wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+    first.restype = advance.restype = wintypes.BOOL
+    close = kernel32.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    ERROR_NO_MORE_FILES = 18
+    handle = snapshot(TH32CS_SNAPPROCESS, 0)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        names = []
+        entry = PROCESSENTRY32W(dwSize=ctypes.sizeof(PROCESSENTRY32W))
+        found = first(handle, ctypes.byref(entry))
+        while found:
+            names.append(entry.szExeFile.lower())
+            found = advance(handle, ctypes.byref(entry))
+        error = ctypes.get_last_error()
+        if error != ERROR_NO_MORE_FILES:
+            raise ctypes.WinError(error)
+        return names
+    finally:
+        close(handle)
+
+
+def _process_names() -> list[str]:
     if not IS_WINDOWS:
         return []
     try:
+        return _snapshot_process_names()
+    except (AttributeError, OSError):
+        pass
+    try:
         out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", "Get-Process | ForEach-Object { $_.Path }"],
-            capture_output=True, text=True, timeout=20, creationflags=0x08000000)
-        return [line.strip().lower() for line in out.stdout.splitlines() if line.strip()]
-    except Exception:
+            ["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace",
+            check=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+        return [row[0].lower() for row in csv.reader(out.stdout.splitlines()) if len(row) >= 2]
+    except (OSError, subprocess.SubprocessError, csv.Error):
         return []
 
 
-_proc_cache: tuple[float, list[str]] = (0.0, [])
+def _process_paths() -> list[str]:
+    """Compatibility helper that now returns executable basenames."""
+    return _process_names()
 
 
 def process_running(exe: Path | str) -> bool:
-    global _proc_cache
-    if time.time() - _proc_cache[0] > 3:
-        _proc_cache = (time.time(), _process_paths())
-    target = str(exe).lower()
-    name = Path(target).name
-    return any(p == target or Path(p).name == name for p in _proc_cache[1])
+    return ntpath.basename(str(exe)).lower() in _process_names()
 
 
 def backup(path: Path, keep: int = 10) -> Path:
@@ -131,11 +184,20 @@ def backup(path: Path, keep: int = 10) -> Path:
     bdir.mkdir(exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     dst = bdir / f"{path.stem}.{stamp}{path.suffix}"
+    index = 2
+    while dst.exists():
+        dst = bdir / f"{path.stem}.{stamp}-{index}{path.suffix}"
+        index += 1
     if path.is_dir():
         shutil.copytree(path, dst)
     else:
         shutil.copy2(path, dst)
-    olds = sorted(bdir.glob(f"{path.stem}.*{path.suffix}"))
+    def backup_order(p: Path) -> tuple[str, int]:
+        timestamp = p.stem[len(path.stem) + 1:]
+        suffix = timestamp[16:]
+        return timestamp[:15], int(suffix) if suffix.isascii() and suffix.isdigit() else 1
+
+    olds = sorted(bdir.glob(f"{path.stem}.*{path.suffix}"), key=backup_order)
     for old in olds[:-keep]:
         try:
             shutil.rmtree(old) if old.is_dir() else old.unlink()

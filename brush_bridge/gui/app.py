@@ -56,7 +56,7 @@ from ..apps.csp_sync import (
     sync_color_to_photoshop,
 )
 from ..apps.sai2 import app_install_from_exe
-from ..core import convert
+from ..core import convert, patches
 from ..core.color_models import rgb8_to_vhsv, vhsv_to_rgb8
 from ..core.convert import DetectedApp, OpenedFile
 from ..core.model import BrushRef
@@ -70,9 +70,11 @@ from ..core.updater import (
     should_auto_check,
     skipped_version,
 )
+from ..formats.sai2 import MAX_GROUP_NAME_CHARS, normalize_group_name
 from .brush_grid import (THUMB, BrushGridView, BrushListModel, GroupTree, PixmapCache, ThumbnailLoader,
                          pil_to_qimage)
 from . import theme
+from .patch_dialog import PatchManagerDialog, create_extension_widget
 
 log = logging.getLogger(__name__)
 
@@ -404,12 +406,12 @@ class TransferPage(QWidget):
                 it.setData(ROLE_SRC, ("file", f))
                 it.setToolTip(str(f.path))
                 self.sources.addItem(it)
-        self.sources.blockSignals(False)
         for i in range(self.sources.count()):
             if cur is not None and self.sources.item(i).data(ROLE_SRC) is not None and \
                     self.sources.item(i).data(ROLE_SRC)[1] is cur[1]:
                 self.sources.setCurrentRow(i)
-                return
+                break
+        self.sources.blockSignals(False)
 
     @staticmethod
     def _target_key(data) -> Optional[tuple]:
@@ -823,15 +825,15 @@ class UtilityPage(QWidget):
         setup_body.addWidget(self.exe_path)
 
         path_row = QHBoxLayout()
-        browse = QPushButton("浏览...")
-        browse.clicked.connect(self._browse_exe)
-        path_row.addWidget(browse)
-        detect = QPushButton("自动检测")
-        detect.clicked.connect(self._detect_sai2)
-        path_row.addWidget(detect)
-        load = QPushButton("读取本地笔刷")
-        load.clicked.connect(self._load_sai2)
-        path_row.addWidget(load)
+        self.browse_button = QPushButton("浏览...")
+        self.browse_button.clicked.connect(self._browse_exe)
+        path_row.addWidget(self.browse_button)
+        self.detect_button = QPushButton("自动检测")
+        self.detect_button.clicked.connect(self._detect_sai2)
+        path_row.addWidget(self.detect_button)
+        self.load_button = QPushButton("读取本地笔刷")
+        self.load_button.clicked.connect(lambda: self._load_sai2())
+        path_row.addWidget(self.load_button)
         path_row.addStretch(1)
         setup_body.addLayout(path_row)
 
@@ -890,6 +892,8 @@ class UtilityPage(QWidget):
         self.group_combo.currentTextChanged.connect(self._pick_group_preset)
         self.group_name = QLineEdit("导入笔刷")
         self.group_name.setPlaceholderText("输入已有工具组名或新建分组名")
+        self.group_name.setMaxLength(MAX_GROUP_NAME_CHARS)
+        self.group_name.setToolTip("输入已有工具组名或新建分组名（SAI2 最多支持 15 个字符）")
         group_label.setBuddy(self.group_name)
         group_row.addWidget(group_label)
         group_row.addWidget(self.group_combo)
@@ -921,6 +925,23 @@ class UtilityPage(QWidget):
         self.csp_optimize_card = CspBrushOptimizeCard(self)
         cards.addWidget(self.csp_optimize_card, 2, 0, 1, 2)
         self._glass_cards = [setup, picker, library, self.csp_optimize_card]
+        self.patch_cards_layout = QVBoxLayout()
+        self.patch_cards_layout.setSpacing(14)
+        cards.addLayout(self.patch_cards_layout, 3, 0, 1, 2)
+
+    def refresh_patch_cards(self, manager: patches.PatchManager | None = None) -> None:
+        manager = manager if manager is not None else patches.patch_manager()
+        while self.patch_cards_layout.count():
+            card = self.patch_cards_layout.takeAt(0).widget()
+            self._glass_cards.remove(card)
+            card.hide()
+            card.deleteLater()
+        for spec in manager.list_utility_cards():
+            card, body = self._card(spec.name)
+            card.setToolTip(spec.description)
+            body.addWidget(create_extension_widget(spec, card))
+            self.patch_cards_layout.addWidget(card)
+            self._glass_cards.append(card)
 
     @staticmethod
     def _card(title: str) -> tuple[QFrame, QVBoxLayout]:
@@ -963,7 +984,15 @@ class UtilityPage(QWidget):
             self.exe_path.setText(path)
             self._load_sai2()
 
-    def _load_sai2(self):
+    def _set_sai2_busy(self, busy: bool):
+        for widget in (self.exe_path, self.browse_button, self.detect_button, self.load_button):
+            widget.setEnabled(not busy)
+        for button in (self.import_folder_button, self.import_files_button):
+            button.setEnabled(not busy and self.install is not None)
+        for button in (self.export_button, self.install_button):
+            button.setEnabled(not busy and bool(self.refs))
+
+    def _load_sai2(self, select_group: Optional[str] = None):
         path = Path(self.exe_path.text().strip())
         self.install = app_install_from_exe(path)
         self.refs = []
@@ -987,7 +1016,8 @@ class UtilityPage(QWidget):
         except Exception as exc:
             self.status.setText(f"读取 SAI2 设置失败：{exc}")
             return
-        cur_group = self.group_name.text().strip() or "导入笔刷"
+        selected_group = normalize_group_name(select_group) if select_group is not None else ""
+        cur_group = selected_group or self.group_name.text().strip() or "导入笔刷"
         choices = []
         for g in ["导入笔刷", *groups]:
             if g and g not in choices:
@@ -998,6 +1028,7 @@ class UtilityPage(QWidget):
         if cur_group in choices:
             self.group_combo.setCurrentText(cur_group)
         self.group_combo.blockSignals(False)
+        selected_item = None
         for ref in self.refs:
             short_group = ref.group.split(" / ")[-1] if ref.group else ""
             label = f"[{short_group}] {ref.name}" if short_group else ref.name
@@ -1005,12 +1036,16 @@ class UtilityPage(QWidget):
             item.setData(Qt.UserRole, ref)
             item.setToolTip(f"{ref.group}\n{ref.detail}" if ref.group else (ref.detail or ref.name))
             self.brushes.addItem(item)
+            if selected_group and ref.group.endswith(f" / {selected_group}"):
+                selected_item = item
         self.status.setText(f"{self.install.label} · 本地笔刷 {len(self.refs)} 支（关闭 SAI2 后可一键导入）")
         self.status.setToolTip(str(self.install.data_dir))
         enabled = bool(self.refs)
         if enabled:
             self.brush_views.setCurrentWidget(self.brushes)
-            self.brushes.setCurrentRow(0)
+            self.brushes.setCurrentItem(selected_item or self.brushes.item(0))
+            if selected_item is not None:
+                self.brushes.scrollToItem(selected_item)
         self.install_button.setEnabled(enabled)
         self.export_button.setEnabled(enabled)
 
@@ -1037,34 +1072,15 @@ class UtilityPage(QWidget):
         self._import_sai2_paths([Path(p) for p in files])
 
     def _import_sai2_paths(self, paths: list[Path]):
-        if not paths or self.install is None:
+        inst = self.install
+        if not paths or inst is None:
             return
         group = self.group_name.text().strip() or "导入笔刷"
-        self.win.busy("正在导入笔刷到 SAI2…")
-        self.import_folder_button.setEnabled(False)
-        self.import_files_button.setEnabled(False)
-        self.install_button.setEnabled(False)
 
         def work():
-            return plugin_app("sai2").install_files(self.install, paths, group_name=group)
+            return plugin_app("sai2").install_files(inst, paths, group_name=group)
 
-        def done(result):
-            self.win.idle()
-            self.import_folder_button.setEnabled(True)
-            self.import_files_button.setEnabled(True)
-            self.install_button.setEnabled(bool(self.refs))
-            if result.ok:
-                self._load_sai2()
-                result_dialog(self, True, result.message, result.files)
-            elif result.needs_app_closed:
-                QMessageBox.information(self, "请先关闭 SAI2", result.message)
-            else:
-                QMessageBox.warning(self, "SAI2 导入失败", result.message)
-
-        run_bg(work, done, lambda msg: (self.win.idle(), self.import_folder_button.setEnabled(True),
-                                        self.import_files_button.setEnabled(True),
-                                        self.install_button.setEnabled(bool(self.refs)),
-                                        QMessageBox.warning(self, "SAI2 导入失败", msg)))
+        self._run_sai2_install(work, group, "正在导入笔刷到 SAI2…", "SAI2 导入失败")
 
     def _selected_ref(self) -> Optional[BrushRef]:
         item = self.brushes.currentItem()
@@ -1072,27 +1088,40 @@ class UtilityPage(QWidget):
 
     def _install_selected(self):
         ref = self._selected_ref()
-        if ref is None or self.install is None:
+        inst = self.install
+        if ref is None or inst is None:
             return
         group = self.group_name.text().strip() or "导入笔刷"
-        self.win.busy("正在安装 SAI2 笔刷…")
-        self.install_button.setEnabled(False)
 
         def work():
             brush = ref.load()
-            return plugin_app("sai2").install(self.install, [brush], group_name=group, prefer_native=True)
+            return plugin_app("sai2").install(inst, [brush], group_name=group, prefer_native=True)
+
+        self._run_sai2_install(work, group, "正在安装 SAI2 笔刷…", "SAI2 安装失败")
+
+    def _run_sai2_install(self, work: Callable[[], Any], group: str, busy_text: str, failure_title: str):
+        self.win.busy(busy_text)
+        self._set_sai2_busy(True)
 
         def done(result):
             self.win.idle()
-            self.install_button.setEnabled(True)
-            if result.ok:
-                self._load_sai2()
+            self._set_sai2_busy(False)
+            if result.needs_app_closed:
+                if result.ok:
+                    self._load_sai2()
+                QMessageBox.warning(self, "请先关闭 SAI2（自定义工具尚未写入）", result.message)
+            elif result.ok:
+                self._load_sai2(select_group=group)
                 result_dialog(self, True, result.message, result.files)
             else:
-                QMessageBox.warning(self, "SAI2 安装失败", result.message)
+                QMessageBox.warning(self, failure_title, result.message)
 
-        run_bg(work, done, lambda msg: (self.win.idle(), self.install_button.setEnabled(True),
-                                        QMessageBox.warning(self, "SAI2 安装失败", msg)))
+        def failed(message):
+            self.win.idle()
+            self._set_sai2_busy(False)
+            QMessageBox.warning(self, failure_title, message)
+
+        run_bg(work, done, failed)
 
     def _export_selected(self):
         ref = self._selected_ref()
@@ -1102,7 +1131,7 @@ class UtilityPage(QWidget):
         if not folder:
             return
         self.win.busy("正在导出 SAI2 笔刷…")
-        self.export_button.setEnabled(False)
+        self._set_sai2_busy(True)
 
         def work():
             brush = ref.load()
@@ -1111,10 +1140,10 @@ class UtilityPage(QWidget):
 
         def done(files):
             self.win.idle()
-            self.export_button.setEnabled(True)
+            self._set_sai2_busy(False)
             result_dialog(self, True, "已导出选中的 SAI2 笔刷。", files)
 
-        run_bg(work, done, lambda msg: (self.win.idle(), self.export_button.setEnabled(True),
+        run_bg(work, done, lambda msg: (self.win.idle(), self._set_sai2_busy(False),
                                         QMessageBox.warning(self, "SAI2 导出失败", msg)))
 
 
@@ -2368,9 +2397,52 @@ class ColorPickerDialog(QDialog):
         )
         self.status_label.setObjectName("status")
         root.addWidget(self.status_label)
+        self.color_bridge_button: QPushButton | None = None
+        self._color_bridge_dialog: QDialog | None = None
+        self.refresh_color_bridges()
         self._update_sync_target_ui(self.mode_combo.currentIndex())
 
         self._sync_from_hsv()
+
+    def refresh_color_bridges(self, manager: patches.PatchManager | None = None) -> None:
+        self._color_bridges = (patches.list_color_bridges() if manager is None else manager.list_color_bridges())
+        if self._color_bridge_dialog is not None:
+            self._color_bridge_dialog.close()
+        if self._color_bridges and self.color_bridge_button is None:
+            self.color_bridge_button = QPushButton("颜色桥接", self)
+            self.color_bridge_button.clicked.connect(self._open_color_bridges)
+            footer = self.layout()
+            footer.insertWidget(footer.indexOf(self.status_label), self.color_bridge_button, 0, Qt.AlignLeft)
+        elif not self._color_bridges and self.color_bridge_button is not None:
+            self.layout().removeWidget(self.color_bridge_button)
+            self.color_bridge_button.hide()
+            self.color_bridge_button.deleteLater()
+            self.color_bridge_button = None
+
+    def _open_color_bridges(self) -> None:
+        if not self._color_bridges or self._color_bridge_dialog is not None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("颜色桥接")
+        dialog.setStyleSheet(theme.build_app_qss())
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.resize(420, 270)
+        layout = QVBoxLayout(dialog)
+        tabs = QTabWidget()
+        for spec in self._color_bridges:
+            page = QWidget()
+            QVBoxLayout(page).addWidget(create_extension_widget(spec, page))
+            index = tabs.addTab(page, spec.name)
+            tabs.setTabToolTip(index, spec.description)
+        layout.addWidget(tabs, 1)
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.button(QDialogButtonBox.Close).setText("关闭")
+        close.rejected.connect(dialog.reject)
+        layout.addWidget(close)
+        self._color_bridge_dialog = dialog
+        dialog.finished.connect(lambda: setattr(self, "_color_bridge_dialog", None))
+        dialog.open()
+        theme.apply_dark_title_bar(dialog, caption=theme.SURFACE)
 
     def _load_saved_csp_anchor(self, key: str = "picker/csp_fg_anchor") -> Optional[dict]:
         raw = str(self.settings.value(key, "")).strip()
@@ -2412,6 +2484,8 @@ class ColorPickerDialog(QDialog):
     def closeEvent(self, event):
         self._sync_timer.stop()
         self._csp_poll_timer.stop()
+        if self._color_bridge_dialog is not None:
+            self._color_bridge_dialog.close()
         if self._eyedropper_overlay is not None:
             self._eyedropper_overlay.close()
             self._eyedropper_overlay = None
@@ -3055,6 +3129,10 @@ class MainWindow(QMainWindow):
         rc = QHBoxLayout(right_corner)
         rc.setContentsMargins(8, 0, 0, 4)
         rc.setSpacing(6)
+        self.patches_button = QPushButton("补丁 / 扩展")
+        self.patches_button.setCursor(Qt.PointingHandCursor)
+        self.patches_button.clicked.connect(self.open_patch_manager)
+        rc.addWidget(self.patches_button)
         self.about_button = QPushButton("关于 / 反馈与赞助")
         self.about_button.setObjectName("aboutCornerButton")
         self.about_button.setCursor(Qt.PointingHandCursor)
@@ -3068,6 +3146,7 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.transfer, "01  笔刷转换")
         self.tabs.addTab(self.diag, "02  修复导入问题")
         self.tabs.addTab(self.tools, "03  便捷工具")
+        self._patch_tabs: dict[str, QWidget] = {}
 
         # Synchronized smooth page + frosted glass crossfade (no screenshot flash)
         self._glass_fade = 1.0
@@ -3101,12 +3180,60 @@ class MainWindow(QMainWindow):
         cl.setContentsMargins(16, 12, 16, 8)
         cl.addWidget(self.tabs)
         self.setCentralWidget(central)
-        self.transfer.set_detected([])
         self.statusBar().showMessage(
             f"就绪 · 拖入笔刷文件即可开始转换 | {app_meta.CREDITS_LINE} · 免费开源 | v{__version__}"
         )
         if not theme.is_offscreen() and "PYTEST_CURRENT_TEST" not in os.environ:
             QTimer.singleShot(1500, self._maybe_check_updates)
+        self.refresh_extensions()
+
+    def refresh_extensions(self, manager: patches.PatchManager | None = None) -> None:
+        manager = manager if manager is not None else patches.patch_manager()
+        self.transfer.set_detected(self.detected)
+        active = self.tabs.currentWidget()
+        active_patch = None
+        for patch_tab_id, page in self._patch_tabs.items():
+            if page is active:
+                active_patch = patch_tab_id
+            self.tabs.removeTab(self.tabs.indexOf(page))
+            page.hide()
+            page.deleteLater()
+        self._patch_tabs.clear()
+        for spec in manager.list_tabs():
+            page = QWidget()
+            QVBoxLayout(page).addWidget(create_extension_widget(spec, page))
+            index = self.tabs.addTab(page, spec.name)
+            self.tabs.setTabToolTip(index, spec.description)
+            self._patch_tabs[spec.id] = page
+        if active_patch in self._patch_tabs:
+            self.tabs.setCurrentWidget(self._patch_tabs[active_patch])
+        self.tools.refresh_patch_cards(manager)
+        picker = getattr(self.tools, "_picker_dialog", None)
+        if picker is not None:
+            picker.refresh_color_bridges(manager)
+
+    def open_patch_manager(self) -> PatchManagerDialog:
+        existing = getattr(self, "_patch_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.refresh()
+                    existing.raise_()
+                    existing.activateWindow()
+                    return existing
+            except RuntimeError:
+                self._patch_dialog = None
+        dialog = PatchManagerDialog(self, on_changed=self.refresh_extensions)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        self._patch_dialog = dialog
+
+        def _clear_patch_dialog(*_):
+            if getattr(self, "_patch_dialog", None) is dialog:
+                self._patch_dialog = None
+
+        dialog.finished.connect(_clear_patch_dialog)
+        dialog.open()
+        return dialog
 
     def _maybe_check_updates(self) -> None:
         if not should_auto_check(self.settings):
@@ -3318,7 +3445,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     # GIL switch interval keeps painting/scrolling responsive while they work (default is 5 ms).
     sys.setswitchinterval(0.0005)
     argv = sys.argv if argv is None else argv
+    if "--safe-mode" in argv:
+        patches.set_safe_mode(True)
+        program = sys.argv[0] if argv[0] == "--safe-mode" else argv[0]
+        argv = [program, *(arg for arg in argv[1:] if arg != "--safe-mode")]
     app = QApplication(argv)
+    app.aboutToQuit.connect(patches.unload_all_patches)
     app.setApplicationName("Brush Bridge")
     f = QFont("Microsoft YaHei UI")
     f.setPointSize(10)

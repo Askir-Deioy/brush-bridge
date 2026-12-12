@@ -1,6 +1,6 @@
 # 问题台账
 
-最后整理：2026-12-10。状态只在有证据时更新：`open`、`investigating`、`fixed_pending_real_app`、`verified`、`wont_fix`。
+最后整理：2026-12-11。状态只在有证据时更新：`open`、`investigating`、`fixed_pending_real_app`、`verified`、`wont_fix`。
 
 | 编号 | 状态 | 问题 | 当前证据 | 下一步 |
 |---|---|---|---|---|
@@ -31,6 +31,7 @@
 | BB-025 | fixed_pending_real_app | 画世界 Pro v8 自制素材 `.bru` 无法识别（`77自调水彩.bru`） | 逐字节核对 `77自调水彩.bru`（`0x3a09bc` 字节）确认 v8 每条记录均含 50 字节前缀（`+8 metadata_len`、`+12/+16/+20` 三段 PNG 长度、`+24 rec_end`），原先 `_records()` 忽略 PNG 段直接按 `metadata_end + 50` 跳导致偏移崩溃且 `list_refs()` 对无预览图记录调用 `_image(b"")` 抛异常。已重写 v8 记录步进、按 field 6/7 与 PNG 尺寸分类提取自定义笔尖/纸纹（含黑墨透明转白底纸纹）及 `roundness`，`77自调水彩.bru` 11/11 支笔刷全部正常识别并提取 `2048×1429` 自制纸纹 | 实机验证导出至 CSP/PS/Krita 后的水彩笔触与纸纹表现 |
 | BB-026 | fixed_pending_real_app | Procreate `.brushset` 直转 CSP `.sut` 异常，而先转 `.abr` 再导入 CSP 反而正常 | 对比本机 CSP `EditImageTool.todb` 内原生 `.abr` 导入结果与 16 支海怪实机笔刷 + `不不-低压感-HB上上铅.brush` 定位 4 处差异：(1) 散布模式（`BrushUseSpray=1`）完全遗漏 `BrushSpraySizeEffector`，导致带散布的笔刷粒子压感/随机大小失效（而 CSP 原生导入 `.abr` 均写入该字段）；(2) Procreate 联动双重笔刷（`link_size=True`）直接套用 `Sub01` 残留 `paintSize`（可达主笔刷 29×），已对齐主笔刷尺寸；(3) 干笔刷（`mix<1%` 浮点残留）误开 `BrushUseWaterColor=1` 且拉色混色未映射至 `BrushMixColorExtension`/`BrushMixColor`；(4) `csp_material.py` `catalog.xml` 硬编码 `version="5.1.2"`，改为随 `Manager.Version` 写出 `1.13.0`/`2.0.0`/`5.1.2` | 请反馈用户在 CSP 中实机对比修复后直转 `.sut` 与 `.abr` 导入的笔触手感 |
 | BB-027 | fixed_pending_real_app | 源文件大小超过 256 MiB 时转换直接失败（`ValueError: 源文件超过 256 MiB 存档限制`） | `core/storage.py` 的 `seal_source()` 在每次 `read()` 与 `export_detailed()` 时无条件执行 `path.read_bytes()` 写入 `source.snapshots`，且超过 `256 MiB` 直接抛异常（同时多笔刷包会按笔刷数重复读入整包导致内存暴涨）。已在 0.7.2 修复：超过 `MAX_SNAPSHOT_BYTES`（64 MiB）的大源文件跳过可选原始整包快照嵌入而正常完成指纹封存与转换，非 `.brushpkg` 目标不读取快照，单文件读取共享 `snapshot_cache` 避免重复 I/O，`brushpkg.py` 扩容至单成员 512 MiB / 总量 4 GiB + Zip64，`reporting.py` 改为 4 MiB 分块流式计算 SHA-256 | 使用 >256 MiB 实机大笔刷包（`.abr`/`.brushset`）验证打开与批量转换内存表现 |
+| BB-028 | fixed_pending_real_app | SAI2 笔刷安装功能导入前两支正常，继续导入更多笔刷后在 SAI2 内找不到 | 结合 `sai2.exe`（2020-06-17 x64）反汇编与 Brush Bridge 代码审计，定位 6 处叠加根因并全部修复：(1) **SAI2 运行中误报绿色“完成”且漏检管理员进程**：`gui/app.py` 先判 `result.ok` 吞掉 `needs_app_closed`，且 `core/system.py` 的 PowerShell `$_.Path` + 3 秒缓存漏检管理员权限运行的 `sai2.exe`（导致退出时被 SAI2 覆写）；已改为 Win32 `CreateToolhelp32Snapshot` 实时进程检测（`tasklist /FO CSV /NH` 兜底）、安装前后双重校验、先判 `needs_app_closed` 弹出醒目警告并将未写入提示置顶；(2) **默认「基本」组刚好剩 2 格即翻页折叠**：SAI2 工具栏为 4 列网格，「基本」组内置 14 格（槽位 `0..13`），前 2 支落在第 4 行第 3/4 格直接可见，第 3 支起落在第 5 行折叠区以下；现直接回报精确行列位置（`第 X 行第 Y 格起`）并在第 5 行起提示向下滚动，GUI 安装后自动定位滚动至新工具；(3) **混合文件夹跳过子目录且吞错**：`apps/sai2.py` 顶层找到文件后即跳过子目录，现同时扫描顶层与 2 层子目录并附加读取失败列表；(4) **跨组全局去重**：`export_brushes()` 改为按目标组去重，修复复制到其他组时静默跳过；(5) **SAI2 原生硬上限与组名截断**：实测反汇编确认每组上限 `1000` 格（`0..999`）、最多 `100` 个工具组（`0..99`）、组号 `1..255`、工具号 `1..65535`、每分类最多 `10000` 个工具、组名上限 `15` UTF-16 字符；已在 `formats/sai2.py` 强制校验、空位回填、ID 回绕与组名归一化，GUI 输入框同步限长 `15`；(6) **原子写入与失败回滚**：改用临时文件原子替换、同秒备份防覆盖、注册/导出失败全量回滚。全量回归 `261 passed, 6 skipped`（含 47 项 SAI2 专项与 GUI 测试），详见 `docs/feedback/2026-12-11-SAI2多笔刷导入定位与边界修复.md` | 请用户在关闭 SAI2 的状态下连续导入 3 支以上笔刷（分别测试「导入笔刷」新组与「基本」组），并在 SAI2 运行时测试误操作拦截弹窗 |
 
 ## 记录规则
 
