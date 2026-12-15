@@ -13,12 +13,15 @@ written as v6.2, which is the most common "cannot import" problem this module fi
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import math
 import mmap
 import struct
 import threading
 import uuid as _uuid
+from contextlib import contextmanager
+from functools import partial
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -272,7 +275,7 @@ def descriptor_bytes(d: Desc) -> bytes:
 # ---------------------------------------------------------------------------------------------
 
 
-def packbits_decode(data: bytes, expected: int) -> bytes:
+def packbits_decode(data: bytes | memoryview, expected: int) -> bytes:
     out = bytearray()
     i, n = 0, len(data)
     while i < n and len(out) < expected:
@@ -288,28 +291,53 @@ def packbits_decode(data: bytes, expected: int) -> bytes:
     return bytes(out[:expected]).ljust(expected, b"\0")
 
 
-def packbits_encode_row(row: bytes) -> bytes:
+def _encode_runs(row: memoryview, triples: np.ndarray) -> bytes:
+    """Each contiguous group of triple starts represents one repeat of length n + 2."""
+    edges = np.flatnonzero(triples[1:] != triples[:-1]) + 1
+    bounds = edges.tolist()
+    if triples[0]:
+        bounds.insert(0, 0)
+    if triples[-1]:
+        bounds.append(len(triples))
     out = bytearray()
-    i, n = 0, len(row)
-    while i < n:
-        j = i + 1
-        while j < n and j - i < 128 and row[j] == row[i]:
-            j += 1
-        if j - i >= 3:
-            out.append(257 - (j - i))
-            out.append(row[i])
-            i = j
-            continue
-        # literal run
-        j = i
-        while j < n and j - i < 128:
-            if j + 2 < n and row[j] == row[j + 1] == row[j + 2]:
-                break
-            j += 1
-        out.append(j - i - 1)
-        out += row[i:j]
-        i = j
+
+    def literals(pos: int, start: int) -> None:
+        for i in range(pos, start, 128):
+            size = min(128, start - i)
+            out.append(size - 1)
+            out.extend(row[i:i + size])
+
+    pos = 0
+    for start, stop in zip(bounds[::2], bounds[1::2]):
+        if start > pos:
+            literals(pos, start)
+        pos = stop + 2
+        blocks, tail = divmod(pos - start, 128)
+        out += bytes((129, row[start])) * blocks
+        if tail:
+            out.extend((0 if tail == 1 else 257 - tail, row[start]))
+    if pos < len(row):
+        literals(pos, len(row))
     return bytes(out)
+
+
+def packbits_encode_row(row: bytes) -> bytes:
+    if len(row) < 3:
+        return bytes((len(row) - 1,)) + row if row else b""
+    a = np.frombuffer(row, np.uint8)
+    same = a[1:] == a[:-1]
+    return _encode_runs(memoryview(row), same[1:] & same[:-1])
+
+
+def _decode_rows(r: _Reader, height: int, width: int) -> bytes:
+    counts = struct.unpack_from(f">{height}H", r.d, r.p)
+    r.p += 2 * height
+    rows = []
+    with memoryview(r.d) as data:
+        for count in counts:
+            rows.append(packbits_decode(data[r.p:r.p + count], width))
+            r.p += count
+    return b"".join(rows)
 
 
 def _bare_channel(r: _Reader, end: int) -> Optional[Image.Image]:
@@ -322,13 +350,7 @@ def _bare_channel(r: _Reader, end: int) -> Optional[Image.Image]:
     bpp = 2 if depth == 16 else 1
     row_bytes = w * bpp
     if comp == 1:
-        counts = struct.unpack_from(f">{h}H", r.d, r.p)
-        r.p += 2 * h
-        rows = []
-        for c in counts:
-            rows.append(packbits_decode(bytes(r.d[r.p:r.p + c]), row_bytes))
-            r.p += c
-        buf = b"".join(rows)
+        buf = _decode_rows(r, h, row_bytes)
     else:
         buf = bytes(r.d[r.p:r.p + h * row_bytes])
     if r.p > end or len(buf) < h * row_bytes:
@@ -357,13 +379,7 @@ def decode_channel(r: _Reader, end: int) -> Optional[tuple[np.ndarray, int]]:
     bpp = 2 if depth == 16 else 1
     row_bytes = w * bpp
     if comp == 1:
-        counts = struct.unpack_from(f">{h}H", r.d, r.p)
-        r.p += 2 * h
-        rows = []
-        for c in counts:
-            rows.append(packbits_decode(bytes(r.d[r.p:r.p + c]), row_bytes))
-            r.p += c
-        buf = b"".join(rows)
+        buf = _decode_rows(r, h, row_bytes)
     else:
         buf = bytes(r.d[r.p:r.p + h * row_bytes])
     r.p = ch_end
@@ -374,26 +390,59 @@ def decode_channel(r: _Reader, end: int) -> Optional[tuple[np.ndarray, int]]:
     return arr, depth
 
 
+def _repeat_packets(a: np.ndarray, same: np.ndarray) -> Optional[bytes]:
+    """Vectorize dense runs (e.g. quantized gradients) without a Python loop per packet."""
+    h, w = a.shape
+    # Every change starts a packet. Cut at 128-column boundaries as well
+    # so a packet never exceeds the PackBits limit or crosses a scanline.
+    starts = np.empty_like(a, dtype=bool)
+    np.logical_not(same, out=starts[:, 1:])
+    starts[:, ::128] = True
+    counts = np.count_nonzero(starts, axis=1)
+    if counts.max() > 32767 or 2 * (counts.sum() + h) >= a.size:
+        return None
+    offsets = np.flatnonzero(starts)
+    lengths = np.diff(offsets, append=a.size)
+    # A one-byte run is the literal packet 0,value. For runs of 2..128
+    # the unsigned control byte is 257-length.
+    packets = np.empty((len(offsets), 2), dtype=np.uint8)
+    packets[:, 0] = (257 - lengths) & 255
+    packets[:, 1] = a.ravel()[offsets]
+    return (counts * 2).astype(">u2").tobytes() + packets.tobytes()
+
+
 def encode_channel(img: Image.Image, top: int = 0, left: int = 0) -> bytes:
     """8-bit VMAL channel (written flag included), selecting PackBits RLE or raw bytes safely."""
-    a = np.asarray(img.convert("L"), dtype=np.uint8)
-    h, w = a.shape
-    raw_bytes = a.tobytes()
-    rows = [packbits_encode_row(a[y].tobytes()) for y in range(h)]
-    rle_len = 2 * h + sum(len(x) for x in rows)
-    use_rle = h > 0 and w > 0 and rle_len < len(raw_bytes) and all(len(x) <= 65535 for x in rows)
+    w, h = img.size
+    raw_bytes = (img if img.mode == "L" else img.convert("L")).tobytes()
+    a = np.frombuffer(raw_bytes, np.uint8).reshape(h, w)
+    same = a[:, 1:] == a[:, :-1]
+    rle = None
+    changes = same.size - np.count_nonzero(same)
+    # Sparse runs are cheaper to assemble by row. Dense, repetitive masks
+    # benefit from packing all runs at once, including isolated pixels.
+    if 32 * h < changes < a.size // 3:
+        # Keep literal packets for noisy regions surrounded by flat borders.
+        isolated = np.count_nonzero(~same[:, 1:] & ~same[:, :-1])
+        if isolated <= changes // 10:
+            rle = _repeat_packets(a, same)
+    if rle is None:
+        triples = same[:, 1:] & same[:, :-1]
+        # Each triple start saves at most one byte. Noisy channels usually
+        # cannot even pay for the two-byte row lengths, so skip packetization.
+        if np.count_nonzero(triples) > 2 * h:
+            data = memoryview(raw_bytes)
+            rows = [_encode_runs(data[y * w:(y + 1) * w], flags) for y, flags in enumerate(triples)]
+            lengths = list(map(len, rows))
+            if 2 * h + sum(lengths) < len(raw_bytes) and max(lengths) <= 65535:
+                rle = struct.pack(f">{h}H", *lengths) + b"".join(rows)
     body = _Writer()
     body.u32(8)
     for v in (top, left, top + h, left + w):
         body.i32(v)
     body.u16(8)
-    if use_rle:
-        body.u8(1)
-        body.raw(struct.pack(f">{h}H", *[len(x) for x in rows]))
-        body.raw(b"".join(rows))
-    else:
-        body.u8(0)
-        body.raw(raw_bytes)
+    body.u8(1 if rle is not None else 0)
+    body.raw(rle if rle is not None else raw_bytes)
     data = body.getvalue()
     return struct.pack(">II", 1, len(data)) + data
 
@@ -426,6 +475,9 @@ class AbrFile:
     presets: list[tuple[Desc, int, int]] = field(default_factory=list)  # desc, raw start, raw end
     groups: list[str] = field(default_factory=list)  # group path per preset
     legacy: list[Brush] = field(default_factory=list)  # v1/v2 brushes
+
+    decoded_samples: dict[str, Optional[Image.Image]] = field(default_factory=dict, repr=False)
+    decoded_patterns: dict[str, tuple[Optional[Image.Image], str]] = field(default_factory=dict, repr=False)
 
     @property
     def version_str(self) -> str:
@@ -481,6 +533,15 @@ def _iter_entries(d, sec: _Section) -> Iterator[tuple[int, int]]:
 def parse(path: Path) -> AbrFile:
     path = Path(path)
     d = _open(path)
+    try:
+        return _parse_data(path, d)
+    except Exception:
+        if isinstance(d, mmap.mmap):
+            d.close()
+        raise
+
+
+def _parse_data(path: Path, d) -> AbrFile:
     version, sub = struct.unpack_from(">HH", d, 0)
     af = AbrFile(path, d, version, sub)
     if version in (1, 2):
@@ -543,6 +604,13 @@ def _parse_groups(d, sec: _Section, n: int) -> list[str]:
 
 
 def sample_image(af: AbrFile, uid: str) -> Optional[Image.Image]:
+    if uid not in af.decoded_samples:
+        af.decoded_samples[uid] = _decode_sample(af, uid)
+    img = af.decoded_samples[uid]
+    return img.copy() if img is not None else None
+
+
+def _decode_sample(af: AbrFile, uid: str) -> Optional[Image.Image]:
     if uid not in af.samples:
         return None
     s, ln = af.samples[uid]
@@ -569,6 +637,13 @@ def sample_image(af: AbrFile, uid: str) -> Optional[Image.Image]:
 
 
 def pattern_image(af: AbrFile, uid: str) -> tuple[Optional[Image.Image], str]:
+    if uid not in af.decoded_patterns:
+        af.decoded_patterns[uid] = _decode_pattern(af, uid)
+    img, name = af.decoded_patterns[uid]
+    return (img.copy() if img is not None else None), name
+
+
+def _decode_pattern(af: AbrFile, uid: str) -> tuple[Optional[Image.Image], str]:
     if uid not in af.patterns:
         return None, ""
     s, ln = af.patterns[uid]
@@ -648,13 +723,7 @@ def _parse_legacy(d, version: int, path: Path) -> list[Brush]:
                 h, w = bottom - top, right - left
                 bpp = 2 if depth == 16 else 1
                 if comp == 1:
-                    counts = struct.unpack_from(f">{h}H", d, r.p)
-                    r.p += 2 * h
-                    rows = []
-                    for c in counts:
-                        rows.append(packbits_decode(bytes(d[r.p:r.p + c]), w * bpp))
-                        r.p += c
-                    buf = b"".join(rows)
+                    buf = _decode_rows(r, h, w * bpp)
                 else:
                     buf = bytes(d[r.p:r.p + h * w * bpp])
                 arr = np.frombuffer(buf, ">u2" if bpp == 2 else np.uint8).reshape(h, w)
@@ -960,6 +1029,8 @@ def brush_to_preset(br: Brush, sample_id: Optional[str], dual_id: Optional[str],
     if sample_id:
         tip.add("Nm  ", "TEXT", br.name)
     tip.add("Spcn", "UntF", ("#Prc", _clamp(br.spacing * 100.0, 1.0, 1000.0, 25.0)))
+    if sample_id and br.tips and max(br.tips[0].size) >= 1024 and tip.num("Spcn") <= 2:
+        br.warn("大尺寸笔尖的间距不超过 2%，Photoshop 绘制时可能卡顿。可在「画笔笔尖形状」中增大间距。")
     tip.add("Intr", "bool", True)
     tip.add("flipX", "bool", bool(br.flip_x))
     tip.add("flipY", "bool", bool(br.flip_y))
@@ -1022,14 +1093,17 @@ def brush_to_preset(br: Brush, sample_id: Optional[str], dual_id: Optional[str],
         dt.add("sampledData", "TEXT", dual_id)
         dual.add("Flip", "bool", False).add("Brsh", "Objc", dt)
         dual.add("BlnM", "enum", ("BlnM", _BLEND_FROM.get(br.dual.mode, "Mltp")))
-        dual.add("useScatter", "bool", True)
-        dual.add("Cnt ", "doub", float(int(_clamp(br.dual.count, 1.0, 16.0, 1.0))))
-        dual.add("bothAxes", "bool", False)
-        dual.add("countDynamics", "Objc", Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
-                 .add("jitter", "UntF", ("#Prc", 0.0)).add("Mnm ", "UntF", ("#Prc", 0.0)))
         dual_scatter_pct = round(_clamp(br.dual.scatter * 100.0, 0.0, 1000.0, 0.0), 2)
-        dual.add("scatterDynamics", "Objc", Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
-                 .add("jitter", "UntF", ("#Prc", dual_scatter_pct)).add("Mnm ", "UntF", ("#Prc", 0.0)))
+        dual_count = int(_clamp(br.dual.count, 1.0, 16.0, 1.0))
+        dual_use_scatter = dual_scatter_pct > 0.0 or dual_count > 1
+        dual.add("useScatter", "bool", dual_use_scatter)
+        if dual_use_scatter:
+            dual.add("Cnt ", "doub", float(dual_count))
+            dual.add("bothAxes", "bool", False)
+            dual.add("countDynamics", "Objc", Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
+                     .add("jitter", "UntF", ("#Prc", 0.0)).add("Mnm ", "UntF", ("#Prc", 0.0)))
+            dual.add("scatterDynamics", "Objc", Desc("brVr").add("bVTy", "long", 0).add("fStp", "long", 25)
+                     .add("jitter", "UntF", ("#Prc", dual_scatter_pct)).add("Mnm ", "UntF", ("#Prc", 0.0)))
     p.add("dualBrush", "Objc", dual)
     p.add("brushGroup", "Objc", Desc("brushGroup").add("useBrushGroup", "bool", False))
 
@@ -1284,6 +1358,19 @@ def write_abr(brushes: list[Brush], out_path: Path, *, prefer_native: bool = Tru
     samples: dict[str, bytes] = {}
     patterns: dict[str, bytes] = {}
     presets: list[bytes] = []
+    image_ids = {}
+
+    def image_id(img: Image.Image, pattern_name: Optional[str] = None) -> str:
+        key = (pattern_name is not None, img.mode, img.size, hashlib.sha256(img.tobytes()).digest())
+        if key not in image_ids:
+            uid = str(_uuid.uuid4())
+            if pattern_name is None:
+                samples[uid] = _sample_entry(img, uid)
+            else:
+                patterns[uid] = _pattern_entry(img, uid, pattern_name)
+            image_ids[key] = uid
+        return image_ids[key]
+
     for br in brushes:
         nat = br.source.native if br.source.format == "abr" else {}
         # A Photoshop v10 descriptor can contain fields that Photoshop rejects
@@ -1312,16 +1399,13 @@ def write_abr(brushes: list[Brush], out_path: Path, *, prefer_native: bool = Tru
                 continue
         sid = did = pid = None
         if br.tips:
-            sid = str(_uuid.uuid4())
-            samples[sid] = _sample_entry(br.tips[0], sid)
+            sid = image_id(br.tips[0])
             if len(br.tips) > 1:
                 br.warn("Photoshop 笔刷只支持单个笔尖图像，已使用第一张。")
         if br.dual is not None:
-            did = str(_uuid.uuid4())
-            samples[did] = _sample_entry(br.dual.image, did)
+            did = image_id(br.dual.image)
         if br.texture is not None:
-            pid = str(_uuid.uuid4())
-            patterns[pid] = _pattern_entry(br.texture.image, pid, br.texture.name)
+            pid = image_id(br.texture.image, br.texture.name or "Texture")
         presets.append(descriptor_bytes(brush_to_preset(br, sid, did, pid)))
 
     desc = _Writer()
@@ -1462,27 +1546,35 @@ class AbrCodec(FormatCodec):
                 return [BrushRef(name=b.name, key=str(i), loader=(lambda b=b: b), thumbnail=(lambda b=b: b.main_tip()),
                                  detail=f"ABR v{af.version}") for i, b in enumerate(af.legacy)]
             refs = []
+            batch = partial(self._open_batch, path)
             for i, (p, _a, _b) in enumerate(af.presets):
                 tip = p.sub("Brsh")
                 name = str(p.get("Nm  ", "") or tip.get("Nm  ", "") or f"Brush {i + 1}")
                 size = tip.num("Dmtr", 0)
                 refs.append(BrushRef(
                     name=name, key=str(i), group=af.groups[i] if i < len(af.groups) else "",
-                    loader=(lambda i=i: self.read_one(path, i)), thumbnail=_thumb(path, i),
+                    open_batch=batch, loader=(lambda i=i: self.read_one(path, i)), thumbnail=_thumb(path, i),
                     detail=f"{int(size)} px" + ("，含纹理" if p.get("useTexture") else "") +
                            ("，双重画笔" if p.sub("dualBrush").get("useDualBrush") else "")))
             return refs
         finally:
             af.close()
 
-    def read_one(self, path: Path, idx: int) -> Brush:
+    @contextmanager
+    def _open_batch(self, path: Path):
         af = parse(Path(path))
         try:
-            if af.legacy:
-                return af.legacy[idx]
-            return preset_to_brush(af, idx)
+            yield lambda idx: af.legacy[idx] if af.legacy else preset_to_brush(af, idx)
         finally:
             af.close()
+            # A recent thumbnail request may still hold another mapping on Windows.
+            with _CACHE_LOCK:
+                for key in [k for k in _CACHE if k[0] == str(path)]:
+                    _CACHE.pop(key).close()
+
+    def read_one(self, path: Path, idx: int) -> Brush:
+        with self._open_batch(path) as read:
+            return read(idx)
 
     def read(self, path: Path) -> list[Brush]:
         af = parse(Path(path))

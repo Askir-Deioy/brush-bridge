@@ -669,3 +669,43 @@ def test_adapter_scan_time_budget(tmp_path):
     found = ap.scan_brush_files([root], budget_s=5)
     assert len(found) == 30
     assert ap.scan_brush_files([root], budget_s=0) == []
+
+
+@pytest.mark.parametrize("size,box,angle", [
+    ((42, 300), (0, 0, 42, 300), 0),
+    ((300, 27), (0, 1, 300, 24), 90),
+    ((300, 130), (1, 9, 198, 121), 0),
+    ((120, 240), (20, 50, 90, 220), 90),
+])
+def test_csp_ribbon_shape_and_spacing(size, box, angle):
+    from io import BytesIO
+    from brush_bridge.formats.csp import variant_to_brush
+    from brush_bridge.formats.csp_binary import MaterialRef, encode_material_refs
+
+    im = Image.new("RGBA", size)
+    im.paste((0, 0, 0, 255), box)
+    ref = MaterialRef(".:12:69:abc:data:material_0.layer", "tip", ".:12:69:abc", 2)
+    v = dict(BrushRibbon=1, BrushRotation=angle, BrushInterval=2000, BrushUsePatternImage=1,
+             BrushPatternImageArray=encode_material_refs([ref]))
+    br = variant_to_brush(v, {}, lambda r: im)
+    files = pc.brush_files(br, prefer_native=False)
+    params, _ = pc.unarchive(files[pc.ARCHIVE])
+    shape = Image.open(BytesIO(files[pc.SHAPE]))
+    x0, y0, x1, y1 = shape.point(lambda p: 255 if p >= 2 else 0).getbbox()
+    assert max(x1 - x0, y1 - y0) == shape.width == shape.height
+    span = x1 - x0 if angle else y1 - y0
+    assert params["plotSpacing"] == pytest.approx(0.93 * span / shape.width)
+    assert params["shapeRotation"] == 1 and params["shapeAzimuth"] is False
+    assert params["shapeAngle"] == pytest.approx(math.radians(angle))
+    assert any("丝带" in note and "描边路径 → 间距" in note for note in br.notes)
+
+
+def test_following_stamps_keep_margins_and_spacing():
+    mask = Image.new("L", (256, 128))
+    mask.paste(200, (30, 10, 160, 60))
+    br = Brush(name="stamps", tips=[mask], spacing=1.025, angle_follow_stroke=True)
+    files = pc.brush_files(br, prefer_native=False)
+    params, _ = pc.unarchive(files[pc.ARCHIVE])
+    assert params["plotSpacing"] == pytest.approx(1.025)
+    assert files[pc.SHAPE] == pc._png_bytes(pc.make_shape_png(mask))
+    assert not any("丝带" in note for note in br.notes)

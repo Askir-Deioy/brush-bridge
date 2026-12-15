@@ -1,3 +1,4 @@
+import struct
 from pathlib import Path
 
 import pytest
@@ -13,12 +14,54 @@ def test_huashijie_write_roundtrip(tmp_path):
     path = codec("huashijie").write([b], tmp_path / "out.bru")[0]
     info = sniff(path)
     assert info and info.format_id == "huashijie" and info.brush_count == 1
+    data = path.read_bytes()
+    assert struct.unpack_from(">I", data, 0x7C)[0] == len(data)
     r = codec("huashijie").read(path)[0]
     assert r.name == "画世界测试"
     assert r.size_px == pytest.approx(140)
     assert r.opacity == pytest.approx(0.73, abs=1e-5)
     assert r.flow == pytest.approx(0.91, abs=1e-5)
     assert r.tips[0].size == (200, 200)
+
+
+@pytest.mark.parametrize("via_brushset", [False, True])
+def test_v5_record_chain(tmp_path, via_brushset):
+    from brush_bridge.core.convert import export_detailed
+
+    brushes = [Brush(name, tips=[Image.new("L", (16, 16), i * 60)])
+               for i, name in enumerate(("墨", "铅笔", "Watercolor"), 1)]
+    path = tmp_path / "group.bru"
+    if via_brushset:
+        src = codec("procreate").write(brushes, tmp_path / "group.brushset")[0]
+        result = export_detailed(codec("procreate").read(src), "huashijie", path)
+        assert result.ok and result.succeeded == 3 and result.files == [path]
+    else:
+        codec("huashijie").write(brushes, path)
+    data = path.read_bytes()
+    assert data[:10] == b"hsjbru\x00\x00\x00\x05"
+    assert struct.unpack_from(">I", data, 10)[0] == len(data)
+    start = 0x64
+    for i in range(3):
+        meta, preview, tip, extra, end = struct.unpack_from(">5I", data, start + 8)
+        assert extra == 0 and end == start + 50 + meta + preview + tip
+        assert end < len(data) if i < 2 else end == len(data)
+        start = end
+    assert [b.name for b in codec("huashijie").read(path)] == [b.name for b in brushes]
+
+
+def test_v5_legacy_eof_pointer_readable_but_rejected_on_write(tmp_path, monkeypatch):
+    from brush_bridge.formats import huashijie
+
+    brushes = [Brush("A"), Brush("B")]
+    broken = bytearray(huashijie._encode(brushes))
+    struct.pack_into(">I", broken, 0x7C, len(broken))
+    legacy = tmp_path / "legacy.bru"
+    legacy.write_bytes(broken)
+    assert [b.name for b in codec("huashijie").read(legacy)] == ["A", "B"]
+    monkeypatch.setattr(huashijie, "_encode", lambda brushes: bytes(broken))
+    with pytest.raises(huashijie.HuaShiJieFormatError, match="偏移"):
+        codec("huashijie").write(brushes, tmp_path / "bad.bru")
+    assert list(tmp_path.iterdir()) == [legacy]
 
 
 def test_huashijie_external_sample_if_available():
@@ -53,7 +96,6 @@ def test_huashijie_rejects_non_bru(tmp_path):
 
 def test_huashijie_v8_custom_png_and_builtin_records(tmp_path):
     import io
-    import struct
     from brush_bridge.formats.huashijie import MAGIC
 
     def _varint(val: int) -> bytes:

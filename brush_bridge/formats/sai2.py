@@ -904,7 +904,7 @@ def shape_params_from_brush(b: Brush, kind: str) -> dict[str, Any]:
         d["GaussianDistribution"] = 0
         d["AbsoluteSize"] = 0
         d["IntegerPosition"] = 0
-    d["HighQualitySampling"] = 1
+    d["HighQualitySampling"] = 0  # SAI2 factory scathqsf default (speed priority)
     if kind == "scatter":
         d["ColJitter"] = int(round(_clamp(b.color.fg_bg_jitter, 0, 1) * 100))
         d["HueJitter"] = int(round(_clamp(b.color.hue_jitter, 0, 1) * 100))
@@ -972,6 +972,10 @@ def compose_tool(b: Brush, mode: str, fom: Optional[str], tex: Optional[str], te
         if k in keys:
             sait_set(sec, k, v)
     return [tool_header(tid, b.name.replace("\n", " ").strip() or "brush", memo), sec, [], []]
+
+
+DENSE_TIP_WARNING = ("大笔尖配合过密的间距（≤ 5%）可能导致 SAI2 卡顿。"
+                     "可在 SAI2 中调大「间距」，或在导入时启用「限制笔尖分辨率」。")
 
 
 def _write_warnings(b: Brush, mode: str) -> None:
@@ -1098,11 +1102,11 @@ def allocate_tool_ids(cat_dir: Path, count: int, first_id: Optional[int] = None)
 
 def export_brushes(brushes: list[Brush], root: Path, *, tools_dir: Optional[Path] = None,
                    first_id: Optional[int] = 1, prefer_native: bool = True, legacy: bool = False,
-                   dedup_group: Optional[str] = None) -> ExportResult:
+                   dedup_group: Optional[str] = None, deduplicate: bool = True) -> ExportResult:
     """Write the assets of ``brushes`` into ``root`` and (if ``tools_dir``) one .saitdat per brush."""
     res = ExportResult()
     aw = AssetWriter(root, legacy)
-    pending: dict[bytes, str] = {}
+    pending: list[tuple[bytes, str]] = []
     duplicates: list[tuple[bytes, str]] = []
     known: dict[bytes, int] = {}
     if tools_dir is not None:
@@ -1121,6 +1125,7 @@ def export_brushes(brushes: list[Brush], root: Path, *, tools_dir: Optional[Path
         nat = b.source.native if b.source.format == "sai2" else {}
         nat_assets: dict[str, Asset] = nat.get("sai2_assets") or {}
         try:
+            fom_asset = nat_assets.get("fom")
             if nat.get("sai2_asset_only"):
                 for a in nat_assets.values():
                     res.assets.append((a.kind, aw.put(a)))
@@ -1139,7 +1144,6 @@ def export_brushes(brushes: list[Brush], root: Path, *, tools_dir: Optional[Path
                         sait_set(sec, "texnam", names["tex"], "U")
             else:
                 mode = choose_mode(b)
-                fom_asset = nat_assets.get("fom")
                 if fom_asset is not None and fom_asset.kind in ("scatter", "brshape") and not b.is_eraser:
                     mode = fom_asset.kind
                 _write_warnings(b, mode)
@@ -1168,6 +1172,9 @@ def export_brushes(brushes: list[Brush], root: Path, *, tools_dir: Optional[Path
                 if b.source.app and b.source.app != "sai2":
                     memo += f" 转换自 {b.source.app}"
                 sections = compose_tool(b, mode, fom, tex, tex_factor, memo)
+            if (fom_asset is not None and fom_asset.kind in ("brshape", "scatter")
+                    and b.spacing <= 0.05 and max(fom_asset.image.size) >= 512):
+                b.warn(DENSE_TIP_WARNING)
         except Exception as e:
             log.exception("SAI2 export %s", b.name)
             res.skipped.append(f"{b.name}：{e}")
@@ -1175,15 +1182,16 @@ def export_brushes(brushes: list[Brush], root: Path, *, tools_dir: Optional[Path
         if tools_dir is None:
             continue
         data = dump_sait(sections).encode("utf-8")
-        if data in known or data in pending:
+        if deduplicate and data in known:
             duplicates.append((data, b.name))
         else:
-            pending[data] = b.name
+            pending.append((data, b.name))
+            known[data] = 0  # Replaced with the allocated tool ID below.
     if tools_dir is not None and pending:
         ids = allocate_tool_ids(tools_dir, len(pending), first_id)
         tools_dir.mkdir(parents=True, exist_ok=True)
         try:
-            for tid, (data, name) in zip(ids, pending.items()):
+            for tid, (data, name) in zip(ids, pending):
                 path = tools_dir / f"{tid}.saitdat"
                 with path.open("xb") as fh:
                     res.tools.append((tid, path, name))
@@ -1495,7 +1503,9 @@ class Sai2Codec(FormatCodec):
             folder = unique_path(folder)
         folder.mkdir(parents=True, exist_ok=True)
         res = export_brushes(brushes, folder, tools_dir=folder / "custool" / "nrm",
-                             prefer_native=options.get("prefer_native", True))
+                             prefer_native=options.get("prefer_native", True), deduplicate=False)
+        if res.skipped:
+            raise ValueError("SAI2 笔刷导出失败：" + "；".join(res.skipped))
         readme = folder / "安装说明.txt"
         readme.write_text(README_TEXT, encoding="utf-8")
         return res.files + [readme]

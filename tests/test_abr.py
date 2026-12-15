@@ -434,3 +434,61 @@ def test_sniff_and_downgrade_future_v11_abr(tmp_path):
     files = info.fixes[0].apply(src, tmp_path / "out")
     assert sniff(files[0]).version == "6.2"
     assert [b.name for b in codec("abr").read(files[0])] == ["新版PS"]
+
+
+def test_packbits_boundaries_and_channel_speed():
+    from time import perf_counter
+
+    rng = np.random.default_rng(42)
+    for n in (1, 2, 3, 127, 128, 129, 255, 256, 257, 1024):
+        for row in (b"x" * n, b"ab" * n, rng.bytes(n), rng.bytes(n) + b"a" * 129 + b"bbb"):
+            encoded = abr.packbits_encode_row(row)
+            assert abr.packbits_decode(memoryview(encoded), len(row)) == row
+    for pixels in (np.array([[7]], np.uint8), np.zeros((1024, 1024), np.uint8),
+                   rng.integers(0, 256, (1024, 1024), dtype=np.uint8),
+                   np.tile((np.arange(1025) // 7).astype(np.uint8), (32, 1)),
+                   rng.integers(0, 4, (100, 513), dtype=np.uint8)):
+        img = Image.fromarray(pixels)
+        start = perf_counter()
+        data = abr.encode_channel(img)
+        assert perf_counter() - start < 0.5  # tolerate slow CI hosts
+        decoded, depth = abr.decode_channel(abr._Reader(data), len(data))
+        assert depth == 8 and np.array_equal(decoded, pixels)
+
+
+def test_shared_bitmaps_encoded_and_decoded_once(tmp_path, monkeypatch):
+    brushes = [_brush("first"), _brush("second")]
+    brushes[1].dual.image = brushes[0].tips[0].copy()
+    path = abr.write_abr(brushes, tmp_path / "shared.abr")
+    af = abr.parse(path)
+    try:
+        assert len(af.samples) == 2 and len(af.patterns) == 1
+        calls = []
+        decode = abr.decode_channel
+
+        def counted(*args):
+            channel = decode(*args)
+            if channel is not None:
+                calls.append(1)
+            return channel
+
+        monkeypatch.setattr(abr, "decode_channel", counted)
+        a, b = [abr.preset_to_brush(af, i) for i in range(2)]
+        assert len(calls) == 3
+        assert a.tips[0].tobytes() == b.dual.image.tobytes()
+        assert a.texture.image.tobytes() == b.texture.image.tobytes()
+    finally:
+        af.close()
+
+
+@pytest.mark.parametrize("scatter,count,enabled", [(0, 1, False), (0, 2, True), (0.3, 1, True)])
+def test_dual_scatter_and_dense_spacing(scatter, count, enabled):
+    b = Brush(name="dense", spacing=0.015, tips=[Image.new("L", (1024, 32))],
+              dual=DualTip(image=_tip(), scatter=scatter, count=count))
+    preset = abr.brush_to_preset(b, "tip", "dual", None)
+    dual = preset.sub("dualBrush")
+    assert dual.get("useScatter") is enabled
+    for key in ("Cnt ", "bothAxes", "countDynamics", "scatterDynamics"):
+        assert (key in dual) is enabled
+    assert preset.sub("Brsh").num("Spcn") == 1.5
+    assert any("卡顿" in note for note in b.notes)

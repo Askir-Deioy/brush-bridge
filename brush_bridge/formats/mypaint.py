@@ -291,6 +291,16 @@ def preview_path(myb: Path) -> Path:
     return myb.with_name(myb.stem + "_prev.png")
 
 
+def unique_brush_path(path: Path) -> Path:
+    """Allocate a shared stem for a brush and its companion preview."""
+    candidate = path
+    i = 2
+    while candidate.exists() or preview_path(candidate).exists():
+        candidate = path.with_name(f"{path.stem} ({i}){path.suffix}")
+        i += 1
+    return candidate
+
+
 # ---------------------------------------------------------------------------------------------
 # codec
 # ---------------------------------------------------------------------------------------------
@@ -395,7 +405,7 @@ class MyPaintCodec(FormatCodec):
             meta = {"description": b.name, "group": b.group}
             # MyPaint derives the brush name from the file name; "_prev" would clash with previews
             stem = safe_filename(b.name).replace("_prev", "-prev")
-            target = out_path.with_suffix(".myb") if single else unique_path(out_path.parent / f"{stem}.myb")
+            target = out_path.with_suffix(".myb") if single else unique_brush_path(out_path.parent / f"{stem}.myb")
             target.write_text(encode_myb(settings, version, meta), encoding="utf-8")
             written.append(target)
             try:

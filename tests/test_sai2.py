@@ -317,6 +317,57 @@ def test_write_package_and_read_back(tmp_path):
     assert all(pkg not in f.parents for f in files2)
 
 
+@pytest.mark.parametrize("mode,count", [("brshape", 1), ("scatter", 2)])
+@pytest.mark.parametrize("side,spacing,warn", [(512, .05, True), (511, .05, False), (512, .06, False)])
+def test_sai2_sampling_and_dense_tip(tmp_path, mode, count, side, spacing, warn):
+    from brush_bridge.core.reporting import _losses
+
+    b = Brush("Dense", tips=[_tip(side, 100)], spacing=spacing, count=count)
+    assert s.choose_mode(b) == mode
+    assert s.shape_params_from_brush(b, mode)["HighQualitySampling"] == 0
+    result = s.export_brushes([b], tmp_path, tools_dir=tmp_path / "custool" / "nrm")
+    assert "scathqsf=I:0" in result.tools[0][1].read_text("utf8").splitlines()
+    assert (s.DENSE_TIP_WARNING in b.notes) is warn
+    assert not _losses(b)
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+@pytest.mark.parametrize("limited", [False, True])
+def test_install_native_limits(settings, closed_sai2, tmp_path, from_file, limited):
+    package = tmp_path / "source"
+    codec("sai2").write([Brush("Dense", size_px=150, spacing=.04, tips=[_tip(640, 320)])], package)
+    [src] = (package / "custool" / "nrm").glob("*.saitdat")
+    original = src.read_bytes().replace(b"scathqsf=I:0", b"scathqsf=I:1")
+    src.write_bytes(original)
+    [brush] = codec("sai2").read(src)
+    opts = dict(max_size_px=40, max_tip_px=256) if limited else dict(max_size_px=5000, max_tip_px=1024)
+    if from_file:
+        result = closed_sai2.install_files(_inst(settings), [src], **opts)
+    else:
+        result = closed_sai2.install(_inst(settings), [brush], **opts)
+    assert result.ok, result.message
+    [tool] = [p for p in result.files if p.suffix == ".saitdat"]
+    [installed] = codec("sai2").read(tool)
+    assert installed.size_px == (40 if limited else 150)
+    assert installed.tips[0].size == ((256, 128) if limited else (640, 320))
+    assert (s.DENSE_TIP_WARNING in result.message) is (not limited)
+    if limited:
+        assert b"scathqsf=I:0" in tool.read_bytes()
+    else:
+        assert tool.read_bytes() == original
+    assert src.read_bytes() == original
+    assert brush.size_px == 150 and brush.tips[0].size == (640, 320)
+    assert brush.source.native["sai2_sections"] and not brush.notes
+
+
+def test_install_limits_leave_standalone_texture_intact(settings, closed_sai2, tmp_path):
+    path = tmp_path / "brushtex" / "Paper.bmp"
+    _save_bmp(path, _noise(320))
+    result = closed_sai2.install_files(_inst(settings), [path], max_size_px=20, max_tip_px=256)
+    assert result.ok and not any(p.suffix == ".saitdat" for p in result.files)
+    assert (settings / "brushtex" / path.name).read_bytes() == path.read_bytes()
+
+
 def test_native_roundtrip_keeps_tool_bytes(settings, tmp_path):
     [b] = codec("sai2").read(settings / "custool" / "nrm" / "1.saitdat")
     codec("sai2").write([b], tmp_path / "out")

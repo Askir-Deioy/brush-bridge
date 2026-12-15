@@ -17,6 +17,7 @@ from typing import Callable, Optional
 
 from PIL import Image
 
+from ..core.imaging import ribbon_spacing
 from ..core.model import (Brush, BrushSource, ColorDynamics, Dynamic, DualTip, EdgeEffect, Texture, WetMix,
                           join_group)
 from ..core.plugin import FileInfo, FormatCodec, Fix, register_codec
@@ -198,15 +199,17 @@ def variant_to_brush(v: dict, node: dict, resolve: ImageResolver, name: str = ""
     b.antialias = int(v.get("AntiAlias") or 0) > 0
     b.stabilization = _clamp(_num(v.get("Stickness")) / 100)
 
-    auto = int(v.get("BrushAutoIntervalType") or 0)
-    if auto == 0:
-        b.spacing = max(0.01, _num(v.get("BrushInterval"), 10) / 100)
-    else:  # automatic spacing presets (narrow / normal / wide)
-        b.spacing = {1: 0.05, 2: 0.1, 3: 0.25}.get(auto, 0.1)
-        b.warn("Clip Studio Paint 的“自动”间隔已按近似的固定间隔转换。")
+    b.ribbon = bool(int(v.get("BrushRibbon") or 0))
+    if not b.ribbon:
+        auto = int(v.get("BrushAutoIntervalType") or 0)
+        if auto == 0:
+            b.spacing = max(0.01, _num(v.get("BrushInterval"), 10) / 100)
+        else:  # automatic spacing presets (narrow / normal / wide)
+            b.spacing = {1: 0.05, 2: 0.1, 3: 0.25}.get(auto, 0.1)
+            b.warn("Clip Studio Paint 的“自动”间隔已按近似的固定间隔转换。")
 
     b.roundness = _clamp(_num(v.get("BrushThickness"), 100) / 100, 0.01)
-    if int(v.get("BrushVerticalThicknes") or 0):
+    if b.roundness < 0.999 and int(v.get("BrushVerticalThicknes") or 0):
         b.angle = 90.0
     b.angle = (b.angle + _num(v.get("BrushRotation"))) % 360
     if b.angle > 180:
@@ -368,6 +371,9 @@ def variant_to_brush(v: dict, node: dict, resolve: ImageResolver, name: str = ""
             after_stroke=bool(int(v.get("BrushWaterEdgeAfterDrag") or 0)))
     if int(v.get("BrushUseRevision") or 0):
         b.stabilization = max(b.stabilization, _clamp(_num(v.get("BrushRevision")) / 100))
+    if b.ribbon:
+        b.angle_follow_stroke = True
+        b.spacing = ribbon_spacing(b.tips[0], b.angle) if b.tips else 0.93
     return b
 
 
@@ -439,6 +445,7 @@ def brush_columns(b: Brush) -> dict[str, object]:
         "BrushFlow": int(round(_clamp(flow) * 100)),
         "BrushFlowEffector": _enc(b.flow_dynamic),
         "BrushHardness": int(round(_clamp(b.hardness) * 100)),
+        "BrushRibbon": 1 if b.ribbon else 0,
         "BrushInterval": interval,
         "BrushAutoIntervalType": 0,
         "BrushThickness": max(1, int(round(_clamp(b.roundness) * 100))),

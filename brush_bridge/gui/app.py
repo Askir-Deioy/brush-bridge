@@ -233,6 +233,36 @@ class PosterEmblem(QWidget):
 # ---------------------------------------------------------------------------------------------
 # Page 1: move brushes
 # ---------------------------------------------------------------------------------------------
+def _brush_limit_controls(layout, *, sai2=False):
+    row = QHBoxLayout()
+    size = QSpinBox()
+    size.setRange(0, 5000)
+    size.setSingleStep(5)
+    size.setSpecialValueText("不限制")
+    size.setSuffix(" px")
+    size.setToolTip("限制导出笔刷的默认尺寸上限（0 表示不限制）；适合控制 SAI2 / PS 笔刷初始大小。")
+    tip = QComboBox()
+    tip.addItem("不限制", 0)
+    tip.addItem("512 px（流畅推荐）", 512)
+    tip.addItem("256 px（极速防卡顿）", 256)
+    tip.addItem("1024 px", 1024)
+    tip.setToolTip("绘制卡顿时推荐限制笔尖分辨率为 512 px，仍卡顿可选 256 px。" if sai2 else
+                   "缩小超大笔尖图片分辨率以显著减轻 SAI2 / PS 放大绘制时的卡顿。")
+    for title, control in (("笔刷大小上限", size), ("笔尖分辨率", tip)):
+        label = QLabel(title)
+        label.setBuddy(control)
+        row.addWidget(label)
+        row.addWidget(control)
+    row.addStretch()
+    layout.addLayout(row)
+    return size, tip
+
+
+def _brush_limit_options(size, tip):
+    return {key: value for key, value in (("max_size_px", size.value()), ("max_tip_px", tip.currentData()))
+            if value > 0}
+
+
 class TransferPage(QWidget):
     export_progress = Signal(int, int)
 
@@ -373,7 +403,15 @@ class TransferPage(QWidget):
         self.capabilities.setObjectName("hint")
         av.addWidget(self.capabilities)
         self.ignore_optional = QCheckBox("允许忽略缺失颗粒（在报告中记录）")
-        av.addWidget(self.ignore_optional)
+        self.invert_texture = QCheckBox("纹理反相（黑白反转）")
+        self.invert_texture.setToolTip(
+            "导出时将纹理/纸纹图像黑白反相，适配 CSP（白底黑纹）与 Procreate / 画世界 Pro 等底色相反的笔刷纹理。")
+        options = QHBoxLayout()
+        options.addWidget(self.ignore_optional)
+        options.addWidget(self.invert_texture)
+        options.addStretch()
+        av.addLayout(options)
+        self.max_size_px, self.max_tip_px = _brush_limit_controls(av)
         rv.addWidget(action)
         self.target.currentIndexChanged.connect(self._target_changed)
         split.addWidget(right)
@@ -600,7 +638,8 @@ class TransferPage(QWidget):
                                                   f"{codec_label(obj)} (*{ext})")
             if not path:
                 return
-            opts = {}
+            opts = _brush_limit_options(self.max_size_px, self.max_tip_px)
+            opts["invert_texture"] = self.invert_texture.isChecked()
             opts["ignore_missing_optional"] = self.ignore_optional.isChecked()
             if obj.id in EXPORT_VERSIONS:
                 app_name, key, choices = EXPORT_VERSIONS[obj.id]
@@ -899,6 +938,7 @@ class UtilityPage(QWidget):
         group_row.addWidget(self.group_combo)
         group_row.addWidget(self.group_name, 1)
         library_body.addLayout(group_row)
+        self.sai2_max_size_px, self.sai2_max_tip_px = _brush_limit_controls(library_body, sai2=True)
 
         action_row = QHBoxLayout()
         self.import_folder_button = QPushButton("导入笔刷包(文件夹)…")
@@ -1076,9 +1116,10 @@ class UtilityPage(QWidget):
         if not paths or inst is None:
             return
         group = self.group_name.text().strip() or "导入笔刷"
+        limits = _brush_limit_options(self.sai2_max_size_px, self.sai2_max_tip_px)
 
         def work():
-            return plugin_app("sai2").install_files(inst, paths, group_name=group)
+            return plugin_app("sai2").install_files(inst, paths, group_name=group, **limits)
 
         self._run_sai2_install(work, group, "正在导入笔刷到 SAI2…", "SAI2 导入失败")
 
@@ -1092,10 +1133,11 @@ class UtilityPage(QWidget):
         if ref is None or inst is None:
             return
         group = self.group_name.text().strip() or "导入笔刷"
+        limits = _brush_limit_options(self.sai2_max_size_px, self.sai2_max_tip_px)
 
         def work():
             brush = ref.load()
-            return plugin_app("sai2").install(inst, [brush], group_name=group, prefer_native=True)
+            return plugin_app("sai2").install(inst, [brush], group_name=group, prefer_native=True, **limits)
 
         self._run_sai2_install(work, group, "正在安装 SAI2 笔刷…", "SAI2 安装失败")
 

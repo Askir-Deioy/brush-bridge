@@ -448,34 +448,32 @@ def _tip_for(brush: Brush) -> bytes:
 
 
 def _encode(brushes: list[Brush]) -> bytes:
-    records = [(_metadata_for(b, i), _preview_for(b), _tip_for(b)) for i, b in enumerate(brushes)]
-    header = bytearray(HEADER_LEN)
-    header[:10] = b"hsjbru\x00\x00\x00\x05"
-    struct.pack_into(">I", header, 0x68, 1)
-    struct.pack_into(">I", header, 0x6C, len(records[0][0]))
-    struct.pack_into(">I", header, 0x70, len(records[0][1]))
-    struct.pack_into(">I", header, 0x74, len(records[0][2]))
-    parts: list[bytes] = [bytes(header)]
-    cursor = HEADER_LEN
-    for i, (metadata, preview, tip) in enumerate(records):
-        if i:
-            prefix = bytearray(PREFIX_LEN)
-            prefix[7] = 1
-            struct.pack_into(">I", prefix, 8, len(metadata))
-            struct.pack_into(">I", prefix, 12, len(preview))
-            struct.pack_into(">I", prefix, 16, len(tip))
-            cursor += PREFIX_LEN
-            end = cursor + len(metadata) + len(preview) + len(tip)
-            struct.pack_into(">I", prefix, 24, end)
-            parts.append(bytes(prefix))
-        parts.extend((metadata, preview, tip))
-        cursor += len(metadata) + len(preview) + len(tip)
-    struct.pack_into(">I", header, 0x7C, cursor)
-    parts[0] = bytes(header)
-    data = b"".join(parts)
-    data = bytearray(data)
+    data = bytearray(HEADER_LEN - PREFIX_LEN)
+    data[:10] = b"hsjbru\x00\x00\x00\x05"
+    for i, brush in enumerate(brushes):
+        metadata, preview, tip = _metadata_for(brush, i), _preview_for(brush), _tip_for(brush)
+        start = len(data)
+        data.extend(bytes(PREFIX_LEN))
+        data.extend(metadata)
+        data.extend(preview)
+        data.extend(tip)
+        struct.pack_into(">6I", data, start + 4, 1, len(metadata), len(preview), len(tip), 0, len(data))
     struct.pack_into(">I", data, 10, len(data))
     return bytes(data)
+
+
+def _validate_prefix_chain(data: bytes, count: int) -> None:
+    """Check the offsets followed by the app, independently of the legacy v5 PNG scan."""
+    start = HEADER_LEN - PREFIX_LEN
+    for i in range(count):
+        if start + PREFIX_LEN > len(data):
+            raise HuaShiJieFormatError(f"BRU 第 {i + 1} 支笔刷记录头不完整")
+        meta, preview, tip, extra, end = struct.unpack_from(">5I", data, start + 8)
+        if extra or end != start + PREFIX_LEN + meta + preview + tip or end > len(data):
+            raise HuaShiJieFormatError(f"BRU 第 {i + 1} 支笔刷结束偏移不正确")
+        start = end
+    if start != len(data):
+        raise HuaShiJieFormatError("BRU 笔刷记录数量与预期不符")
 
 
 @register_codec
@@ -559,7 +557,10 @@ class HuaShiJieCodec(FormatCodec):
         tmp.write_bytes(data)
         try:
             # Structural validation catches truncated output before exposing it to the user.
-            _records(tmp)
+            raw, records = _records(tmp)
+            _validate_prefix_chain(raw, len(brushes))
+            if len(records) != len(brushes):
+                raise HuaShiJieFormatError("BRU 回读笔刷数量与预期不符")
             tmp.replace(out_path)
         except Exception:
             tmp.unlink(missing_ok=True)

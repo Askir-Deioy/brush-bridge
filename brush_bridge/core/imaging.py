@@ -2,9 +2,28 @@
 from __future__ import annotations
 
 import math
+from typing import Optional
 
 import numpy as np
 from PIL import Image, ImageOps
+
+from .model import Brush
+
+
+def invert_brush_textures(brush: Brush) -> bool:
+    """Invert texture pixels on an export copy and disable native replay if changed."""
+    changed = False
+    for layer in (brush, brush.dual):
+        if layer is None or layer.texture is None or layer.texture.image is None:
+            continue
+        if layer is brush.dual and layer.texture is brush.texture:
+            continue  # Shared texture already inverted on the primary layer.
+        layer.texture.image = ImageOps.invert(layer.texture.image.convert("L"))
+        changed = True
+    if changed:
+        brush.source.native = {}
+        brush.warn("已按用户选项对纹理执行黑白反相。")
+    return changed
 
 
 def round_tip(size: int, hardness: float = 1.0, roundness: float = 1.0, angle: float = 0.0) -> Image.Image:
@@ -78,6 +97,46 @@ def fit(img: Image.Image, max_side: int) -> Image.Image:
     return img.resize((max(1, round(img.width * s)), max(1, round(img.height * s))), Image.LANCZOS)
 
 
+def apply_brush_limits(brush: Brush, *, max_size_px: Optional[float] = None,
+                       max_tip_px: Optional[int] = None) -> bool:
+    """Limit an export copy in place, keeping native replay for unchanged brushes."""
+    size_changed = tip_changed = False
+    if max_size_px is not None and max_size_px > 0:
+        limit = float(max_size_px)
+        if brush.size_px > limit:
+            brush.size_px = limit
+            size_changed = True
+        if brush.max_size_px is not None and brush.max_size_px > limit:
+            brush.max_size_px = limit
+            size_changed = True
+        if brush.min_size_px > brush.size_px:
+            brush.min_size_px = brush.size_px
+            size_changed = True
+        if brush.dual is not None and brush.dual.size_px > limit:
+            brush.dual.size_px = limit
+            size_changed = True
+        if size_changed:
+            brush.warn(f"已按用户选项将笔刷大小限制在 {limit:g} px 以内。")
+
+    if max_tip_px is not None and max_tip_px > 0:
+        side = int(max_tip_px)
+        for images in (brush.tips, brush.tip_colors):
+            for i, image in enumerate(images):
+                if max(image.size) > side:
+                    images[i] = fit(image, side)
+                    tip_changed = True
+        if brush.dual is not None and brush.dual.image is not None and max(brush.dual.image.size) > side:
+            brush.dual.image = fit(brush.dual.image, side)
+            tip_changed = True
+        if tip_changed:
+            brush.warn(f"已按用户选项将笔尖分辨率限制在 {side} px 以内。")
+
+    if size_changed or tip_changed:
+        brush.source.native = {}
+        return True
+    return False
+
+
 def pad_square(img: Image.Image, fill: int = 0) -> Image.Image:
     w, h = img.size
     if w == h:
@@ -96,6 +155,28 @@ def trim(img: Image.Image, threshold: int = 1, margin: int = 1) -> Image.Image:
     x0, x1 = max(0, xs.min() - margin), min(img.width, xs.max() + 1 + margin)
     y0, y1 = max(0, ys.min() - margin), min(img.height, ys.max() + 1 + margin)
     return img.crop((x0, y0, x1, y1))
+
+
+def ribbon_spacing(mask: Image.Image, angle: float) -> float:
+    """Project painted pixel cells onto the rotated Y axis, with 7% overlap."""
+    ink = np.asarray(mask) >= 2
+    rows = np.flatnonzero(ink.any(axis=1))
+    if not len(rows):
+        return 0.93
+    if angle % 180 == 0:
+        span = rows[-1] - rows[0] + 1
+    elif angle % 180 == 90:
+        cols = np.flatnonzero(ink.any(axis=0))
+        span = cols[-1] - cols[0] + 1
+    else:
+        # Only the leftmost and rightmost painted pixel in each row can be extrema.
+        a = math.radians(angle)
+        dx, dy = math.sin(a), math.cos(a)
+        left = ink.argmax(axis=1)[rows] * dx
+        right = (mask.width - 1 - ink[:, ::-1].argmax(axis=1)[rows]) * dx
+        span = ((rows * dy + np.maximum(left, right)).max()
+                - (rows * dy + np.minimum(left, right)).min() + abs(dx) + abs(dy))
+    return min(1.0, max(0.02, float(span) * 0.93 / max(mask.size)))
 
 
 def stroke_preview(brush, width: int = 360, height: int = 72) -> Image.Image:

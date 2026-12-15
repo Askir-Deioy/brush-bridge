@@ -161,7 +161,9 @@ def _sha256_file(path: Path) -> str:
 
 
 def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_missing_optional=False,
-                    progress=None, load_errors=None, **options):
+                    progress=None, load_errors=None, invert_texture: bool = False,
+                    max_size_px=None, max_tip_px=None, **options):
+    from .imaging import apply_brush_limits, invert_brush_textures
     from .patches import apply_brush_transforms
     from .plugin import codec
     cid = TARGETS.get(target, target)
@@ -186,8 +188,8 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
                 result.cancelled = True
                 continue
             try:
-                seal_source(original, embed_snapshot=(cid == "brushpkg"), snapshot_cache=snapshot_cache)
                 b = prepare_export(original) if cid != "brushpkg" else prepare_export_package(original)
+                seal_source(b, embed_snapshot=(cid == "brushpkg"), snapshot_cache=snapshot_cache)
                 if cid != "brushpkg":
                     b = apply_brush_transforms(b, stage="pre_export", target=cid)
                     row["warnings"] = list(b.notes)
@@ -206,6 +208,9 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
                                 b.warn(f"已按用户选择忽略缺少的可选资源 {role}：{resource.get('name', '')}")
                                 if role == "grain":
                                     b.texture = None
+                apply_brush_limits(b, max_size_px=max_size_px, max_tip_px=max_tip_px)
+                if invert_texture:
+                    invert_brush_textures(b)
                 _warnings(b, cid)
                 # A Procreate brushset stores each native archive and its PNGs in a ZIP.
                 # Writing and reopening the entire archive once per brush makes an 18-brush
@@ -234,6 +239,17 @@ def export_detailed(brushes, target, out_path, *, cancel_event=None, ignore_miss
                 _validate(c, files, len(successful), stage, allow_missing_resources=(cid == "procreate"))
                 # Finish all validation before moving anything into the result directory.
                 for child in list(final_dir.iterdir()):
+                    if cid == "mypaint":
+                        from ..formats.mypaint import preview_path, unique_brush_path
+                        if child.suffix != ".myb":
+                            continue  # Move each preview with its corresponding brush.
+                        dst = unique_brush_path(out_path.parent / child.name)
+                        os.replace(child, dst)
+                        result.files.append(dst)
+                        if preview_path(child).exists():
+                            os.replace(preview_path(child), preview_path(dst))
+                            result.files.append(preview_path(dst))
+                        continue
                     dst = _unique(out_path.parent / child.name)
                     child_resolved = child.resolve()
                     relative_files = [

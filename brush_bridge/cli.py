@@ -76,7 +76,9 @@ def cmd_convert(a) -> int:
     for e in errors:
         _out(e)
     result = convert.export_detailed(brushes, a.to, Path(a.out),
-                                     ignore_missing_optional=a.ignore_missing_optional, load_errors=errors)
+                                     ignore_missing_optional=a.ignore_missing_optional, load_errors=errors,
+                                     invert_texture=a.invert_texture,
+                                     max_size_px=a.max_size_px, max_tip_px=a.max_tip_px)
     for row in result.entries:
         for note in row["warnings"]:
             _out(f"  [{row['name']}] {note}")
@@ -148,6 +150,9 @@ def main(argv=None) -> int:
     s.add_argument("-o", "--out", required=True, help="output file")
     s.add_argument("--only", help="brush indices, e.g. 0,3,5-8")
     s.add_argument("--ignore-missing-optional", action="store_true", help="明确忽略缺少的可选颗粒并记录报告")
+    s.add_argument("--max-size-px", type=float, default=None, help="笔刷大小上限（px，默认不限制）")
+    s.add_argument("--max-tip-px", type=int, default=None, help="笔尖图片最长边上限（px，默认不限制）")
+    s.add_argument("--invert-texture", action="store_true", help="导出时对纹理执行黑白反相")
     s.set_defaults(fn=cmd_convert)
     s = sub.add_parser("patches", help="管理外部补丁和绘画软件桥接")
     s.set_defaults(fn=cmd_patches)

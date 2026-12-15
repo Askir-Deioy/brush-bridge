@@ -31,13 +31,15 @@ import re
 import time
 import uuid as _uuid
 import zipfile
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 from PIL import Image, ImageOps
 
-from ..core.imaging import pad_square, round_tip, stroke_preview, tip_mask
+from ..core.imaging import pad_square, ribbon_spacing, round_tip, stroke_preview, tip_mask, trim
 from ..core.model import (Brush, BrushRef, BrushSource, ColorDynamics, DualTip, Dynamic, EdgeEffect, Texture,
                           WetMix)
 from ..core.plugin import FileInfo, FormatCodec, register_codec
@@ -487,6 +489,7 @@ class _Entry:
     def __init__(self, prefix: str, set_index: int):
         self.prefix = prefix  # "" for .brush, "UUID/" for brushset folders
         self.set_index = set_index
+        self.members: set[str] = set()
 
 
 def _is_junk(name: str) -> bool:
@@ -496,16 +499,16 @@ def _is_junk(name: str) -> bool:
 def _list_entries(zf: zipfile.ZipFile) -> tuple[list[_Entry], str]:
     """Return the brushes (in Procreate's order) and the brushset name ('' for single brushes)."""
     names = [n for n in zf.namelist() if not _is_junk(n)]
-    prefixes = []
+    prefixes = set()
     for n in names:
         if n == ARCHIVE or n.endswith("/" + ARCHIVE):
             pre = n[: -len(ARCHIVE)]
             segs = pre.rstrip("/").split("/")
             if "Reset" in segs or (segs and re.fullmatch(r"Sub\d+", segs[-1])):
                 continue  # factory-reset copy / second brush of a combined brush
-            prefixes.append(pre)
+            prefixes.add(pre)
     set_name = ""
-    order: list[str] = []
+    order: dict[str, _Entry] = {}
     plist_name = next((n for n in names if n == BRUSHSET_PLIST or n.endswith("/" + BRUSHSET_PLIST)), None)
     if plist_name:
         base = plist_name[: -len(BRUSHSET_PLIST)]
@@ -518,9 +521,19 @@ def _list_entries(zf: zipfile.ZipFile) -> tuple[list[_Entry], str]:
             for u in meta.get("brushes") or []:
                 pre = f"{base}{u}/"
                 if pre in prefixes and pre not in order:
-                    order.append(pre)
-    order += sorted(p for p in prefixes if p not in order)
-    return [_Entry(p, i) for i, p in enumerate(order)], set_name
+                    order[pre] = _Entry(pre, len(order))
+    for pre in sorted(prefixes - order.keys()):
+        order[pre] = _Entry(pre, len(order))
+    # Index nested reset/combined resources by their owning brush folder once.
+    for name in names:
+        prefix = ""
+        if prefix in order:
+            order[prefix].members.add(name)
+        for part in name.split("/")[:-1]:
+            prefix += part + "/"
+            if prefix in order:
+                order[prefix].members.add(name)
+    return list(order.values()), set_name
 
 
 def _read_png(zf: zipfile.ZipFile, name: str) -> Optional[Image.Image]:
@@ -1008,9 +1021,12 @@ def _pow2(n: int, lo: int, hi: int) -> int:
     return min(s, hi)
 
 
-def make_shape_png(tip: Image.Image) -> Image.Image:
+def make_shape_png(tip: Image.Image, *, ribbon: bool = False) -> Image.Image:
     """Square, power-of-two, white-on-black L image as Procreate expects for Shape.png."""
-    g = tip_mask(tip)
+    # CSP masks already encode coverage, even when white ink fills the border.
+    g = tip if ribbon and tip.mode == "L" else tip_mask(tip)
+    if ribbon:
+        g = trim(g, threshold=2, margin=0)
     g = pad_square(g, 0)
     side = _pow2(g.width, 64, MAX_SHAPE_SIDE)
     if g.width != side:
@@ -1085,10 +1101,17 @@ def brush_files(br: Brush, *, prefer_native: bool = True) -> dict[str, bytes]:
     else:
         params = brush_to_params(br, has_grain=grain_img is not None)
         chains = {}
-    files[ARCHIVE] = archive(params, chains)
     # computed tips are rendered circular: Procreate applies roundness/angle from the archive itself
     tip = br.tips[0] if br.tips else round_tip(256, br.hardness)
-    files[SHAPE] = _png_bytes(make_shape_png(tip))
+    ribbon = br.ribbon and not (prefer_native and nat.get("params"))
+    shape = make_shape_png(tip, ribbon=ribbon)
+    if ribbon:
+        # shapeAngle already stores the model rotation in radians.
+        params.update(plotSpacing=ribbon_spacing(shape, br.angle), shapeRotation=1.0, shapeAzimuth=False)
+        br.warn("Procreate 不支持 CSP 丝带(Ribbon) 的网格弯曲，已转为紧密跟随笔画方向的连续盖印。"
+                "急弯处如有接缝，可在「描边路径 → 间距」微调。")
+    files[ARCHIVE] = archive(params, chains)
+    files[SHAPE] = _png_bytes(shape)
     if grain_img is not None:
         files[GRAIN] = _png_bytes(grain_img)
     preview = br.preview
@@ -1164,7 +1187,7 @@ def _attach_combined(zf: zipfile.ZipFile, e: _Entry, names: set[str], params: di
 
 def _load_entry(zf: zipfile.ZipFile, e: _Entry, path: Path, set_name: str) -> Brush:
     data, params, chains = _read_archive(zf, e)
-    names = set(zf.namelist())
+    names = e.members
     shape = _read_png(zf, e.prefix + SHAPE) if e.prefix + SHAPE in names else None
     grain = _read_png(zf, e.prefix + GRAIN) if e.prefix + GRAIN in names else None
     thumb = _read_png(zf, e.prefix + THUMB) if e.prefix + THUMB in names else None
@@ -1173,8 +1196,8 @@ def _load_entry(zf: zipfile.ZipFile, e: _Entry, path: Path, set_name: str) -> Br
         _attach_combined(zf, e, names, params, br)
     br.group = set_name
     files = {}
-    for n in zf.namelist():
-        if n.startswith(e.prefix) and not n.endswith("/") and not _is_junk(n) and n != e.prefix + ARCHIVE:
+    for n in sorted(names):
+        if not n.endswith("/") and n != e.prefix + ARCHIVE:
             rel = n[len(e.prefix):]
             if rel == BRUSHSET_PLIST:
                 continue
@@ -1272,6 +1295,7 @@ class ProcreateCodec(FormatCodec):
     def list_refs(self, path: Path) -> list[BrushRef]:
         path = Path(path)
         refs = []
+        batch = partial(self._open_batch, path)
         with zipfile.ZipFile(path) as zf:
             entries, set_name = _list_entries(zf)
             names = set(zf.namelist())
@@ -1288,7 +1312,7 @@ class ProcreateCodec(FormatCodec):
                     detail.append("含纹理")
                 if isinstance(params.get("bundledShapePath"), str) and e.prefix + SHAPE not in names:
                     detail.append("内置形状")
-                refs.append(BrushRef(name=nm, key=str(i), group=set_name,
+                refs.append(BrushRef(name=nm, key=str(i), group=set_name, open_batch=batch,
                                      loader=(lambda i=i: self.read_one(path, i)),
                                      thumbnail=(lambda i=i: self._thumb(path, i)),
                                      detail="，".join(detail)))
@@ -1304,11 +1328,15 @@ class ProcreateCodec(FormatCodec):
             shape = _read_png(zf, e.prefix + SHAPE) if e.prefix + SHAPE in zf.namelist() else None
             return _gray_white_paint(shape) if shape is not None else None
 
-    def read_one(self, path: Path, idx: int) -> Brush:
-        path = Path(path)
+    @contextmanager
+    def _open_batch(self, path: Path):
         with zipfile.ZipFile(path) as zf:
             entries, set_name = _list_entries(zf)
-            return _load_entry(zf, entries[idx], path, set_name)
+            yield lambda idx: _load_entry(zf, entries[idx], path, set_name)
+
+    def read_one(self, path: Path, idx: int) -> Brush:
+        with self._open_batch(Path(path)) as read:
+            return read(idx)
 
     def read(self, path: Path) -> list[Brush]:
         path = Path(path)

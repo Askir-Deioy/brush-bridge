@@ -6,14 +6,17 @@ rewrites custool when it exits).
 """
 from __future__ import annotations
 
+import copy
 import datetime
 import logging
 import os
 import re
 import struct
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
+from ..core.imaging import apply_brush_limits
 from ..core.model import Brush, BrushRef
 from ..core.plugin import AppAdapter, AppInstall, InstallResult, codec, codecs, register_app, sniff
 from ..core.system import IS_WINDOWS, file_version, find_programs
@@ -166,10 +169,20 @@ class Sai2Adapter(AppAdapter):
             return []
         return [name for _gid, name, _slots in fmt.tool_groups(cat_dir) if name]
 
-    def install(self, inst: AppInstall, brushes: list[Brush], **options) -> InstallResult:
+    def install(self, inst: AppInstall, brushes: list[Brush], *,
+                max_size_px=None, max_tip_px=None, **options) -> InstallResult:
         if not brushes:
             return InstallResult(False, "没有要安装的笔刷。")
         root = Path(inst.data_dir) if inst.data_dir else None
+        if (max_size_px or 0) > 0 or (max_tip_px or 0) > 0:
+            brushes = [copy.deepcopy(b) for b in brushes]
+            for b in brushes:
+                # Standalone textures and bristle assets have no tool size to cap.
+                if not (b.source.format == "sai2" and b.source.native.get("sai2_asset_only")):
+                    apply_brush_limits(b, max_size_px=max_size_px, max_tip_px=max_tip_px)
+        else:
+            # Export adds warnings. Keep them local without copying large native assets.
+            brushes = [replace(b, notes=list(b.notes)) for b in brushes]
         legacy = bool(inst.extra.get("legacy_layout"))
         wants_tools = options.get("create_tools", True) and any(
             not (b.source.format == "sai2" and b.source.native.get("sai2_asset_only")) for b in brushes)
@@ -253,6 +266,8 @@ class Sai2Adapter(AppAdapter):
         if legacy:
             lines.append("这个版本的 SAI2 早于 2020-01-07，不支持自定义工具文件，只安装了形状和纹理，"
                          "请在工具设置里手动选择它们。")
+        if any(fmt.DENSE_TIP_WARNING in b.notes for b in brushes):
+            lines.append(fmt.DENSE_TIP_WARNING)
         if tool_error:
             lines.append(f"创建自定义工具失败：{tool_error}")
         if backups:
@@ -278,7 +293,8 @@ class Sai2Adapter(AppAdapter):
         return InstallResult(ok, "\n".join(lines) or "没有安装任何内容。", files=files, needs_app_closed=blocked,
                              backup=backups[0] if backups else None)
 
-    def install_files(self, inst: AppInstall, files: list[Path], **options) -> InstallResult:
+    def install_files(self, inst: AppInstall, files: list[Path], *,
+                      max_size_px=None, max_tip_px=None, **options) -> InstallResult:
         """Install a SAI2 package folder, .saitdat, shape BMP(+INI), or any supported brush file."""
         brushes: list[Brush] = []
         errors: list[str] = []
@@ -366,7 +382,7 @@ class Sai2Adapter(AppAdapter):
         if not brushes:
             res = InstallResult(False, "这些文件里没有可以安装到 SAI2 的笔刷。")
         else:
-            res = self.install(inst, brushes, **options)
+            res = self.install(inst, brushes, max_size_px=max_size_px, max_tip_px=max_tip_px, **options)
         if errors:
             res.message += "\n以下文件读取失败（未安装）：\n" + "\n".join(errors)
         return res

@@ -20,7 +20,7 @@ MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 # These fields were added after .brushpkg files began storing fingerprints.
 # Their default values must hash the same as their absence in older archives.
 _FINGERPRINT_DEFAULTS = {
-    model.Brush: {"flip_x_random", "flip_y_random", "taper_size", "taper_opacity", "roundness_pressure"},
+    model.Brush: {"flip_x_random", "flip_y_random", "taper_size", "taper_opacity", "roundness_pressure", "ribbon"},
     model.DualTip: {"angle", "angle_follow_stroke", "angle_jitter", "flip_x_random", "flip_y_random",
                     "link_size", "size_dynamic", "flow", "flow_dynamic", "texture"},
 }

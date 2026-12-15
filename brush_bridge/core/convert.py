@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import zipfile
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -107,13 +108,30 @@ def diagnose(path: Path, detected: Optional[list[DetectedApp]] = None) -> Option
 
 
 def load_brushes(refs: list[BrushRef]) -> tuple[list[Brush], list[str]]:
-    brushes, errors = [], []
-    for r in refs:
+    from .storage import seal_source
+
+    groups = {}
+    for i, ref in enumerate(refs):
+        groups.setdefault(ref.open_batch, []).append(i)
+    loaded, failures, snapshots = {}, {}, {}
+    for factory, indices in groups.items():
         try:
-            brushes.append(r.load())
+            with factory() if factory else nullcontext() as read:
+                for i in indices:
+                    ref = refs[i]
+                    try:
+                        loaded[i] = (seal_source(read(int(ref.key)), snapshot_cache=snapshots)
+                                     if read else ref.load())
+                    except Exception as e:
+                        log.exception("load %s", ref.name)
+                        failures[i] = str(e)
         except Exception as e:
-            log.exception("load %s", r.name)
-            errors.append(f"「{r.name}」读取失败：{e}")
+            log.exception("open brush archive")
+            for i in indices:
+                if i not in loaded:
+                    failures.setdefault(i, str(e))
+    brushes = [loaded[i] for i in sorted(loaded)]
+    errors = [f"「{refs[i].name}」读取失败：{failures[i]}" for i in sorted(failures)]
     return brushes, errors
 
 
@@ -141,14 +159,21 @@ def app_export_codec(adapter: AppAdapter):
     return None
 
 
-def export(brushes: list[Brush], codec_id: str, out_path: Path, **options) -> list[Path]:
+def export(brushes: list[Brush], codec_id: str, out_path: Path, *,
+           invert_texture: bool = False, max_size_px=None, max_tip_px=None, **options) -> list[Path]:
+    from .imaging import apply_brush_limits, invert_brush_textures
     from .storage import prepare_export
     c = codec(codec_id)
     out_path = safe_output_path(Path(out_path), known_suffixes=c.extensions)
     if not out_path.suffix and c.extensions:
         out_path = out_path.with_suffix(c.extensions[0])
     import copy
-    return c.write([copy.deepcopy(b) if codec_id == "brushpkg" else prepare_export(b) for b in brushes], out_path, **options)
+    prepared = [copy.deepcopy(b) if codec_id == "brushpkg" else prepare_export(b) for b in brushes]
+    for b in prepared:
+        apply_brush_limits(b, max_size_px=max_size_px, max_tip_px=max_tip_px)
+        if invert_texture:
+            invert_brush_textures(b)
+    return c.write(prepared, out_path, **options)
 
 
 from .reporting import export_detailed, capability_text

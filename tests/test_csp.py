@@ -583,3 +583,32 @@ def test_procreate_to_csp_spray_effector_linked_dual_wet_and_catalog_version(tmp
         tool_ver_1x = ET.fromstring(zf.read("catalog.xml")).find(".//tool").attrib["version"]
     assert tool_ver_1x == "1.13.0"
 
+
+@pytest.mark.parametrize("interval,auto", [(10, 2), (102.5, 0), (2000, 0)])
+def test_ribbon_ignores_interval_and_vertical_thickness(interval, auto):
+    from brush_bridge.formats.csp import variant_to_brush, brush_columns
+
+    ref = MaterialRef(".:12:69:abc:data:material_0.layer", "tip", ".:12:69:abc", 2)
+    im = Image.new("RGBA", (42, 300))
+    im.paste((0, 0, 0, 255), (0, 30, 42, 270))
+    v = dict(BrushRibbon=1, BrushVerticalThicknes=1, BrushThickness=100, BrushRotation=0,
+             BrushAutoIntervalType=auto, BrushInterval=interval, BrushUsePatternImage=1,
+             BrushPatternImageArray=encode_material_refs([ref]))
+    b = variant_to_brush(v, {}, lambda r: im)
+    assert b.ribbon and b.angle_follow_stroke and b.angle == 0
+    assert b.spacing == pytest.approx(0.93 * 240 / 300)
+    assert not any("自动" in note for note in b.notes)
+    assert brush_columns(b)["BrushRibbon"] == 1
+    v.update(BrushRibbon=0, BrushThickness=60)
+    plain = variant_to_brush(v, {}, lambda r: im)
+    assert plain.angle == 90 and brush_columns(plain)["BrushRibbon"] == 0
+
+
+def test_ribbon_sut_and_package(tmp_path):
+    from brush_bridge.formats.brushpkg import BrushPackageCodec
+
+    b = Brush(name="丝带", ribbon=True, tips=[Image.new("L", (32, 128), 180)])
+    for codec, suffix in [(CspCodec(), ".sut"), (BrushPackageCodec(), ".brushpkg")]:
+        path = codec.write([b], tmp_path / ("ribbon" + suffix))[0]
+        assert codec.read(path)[0].ribbon
+

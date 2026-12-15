@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid as _uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, ContextManager, Optional
 
 from PIL import Image
 
@@ -228,6 +228,7 @@ class Brush:
     taper_size: float = 1.0
     taper_opacity: float = 0.0
     roundness_pressure: float = 0.0
+    ribbon: bool = False
 
     def warn(self, msg: str) -> None:
         if msg not in self.notes:
@@ -259,6 +260,9 @@ class BrushRef:
     loader: Optional[Callable[[], Brush]] = None
     thumbnail: Optional[Callable[[], Optional[Image.Image]]] = None
     detail: str = ""
+
+    # Refs from one archive share a factory, never an open file.
+    open_batch: Optional[Callable[[], ContextManager[Callable[[int], Brush]]]] = None
 
     def load(self) -> Brush:
         if self.loader is None:

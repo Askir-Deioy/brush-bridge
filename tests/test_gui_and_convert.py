@@ -32,6 +32,49 @@ def test_open_export_diagnose(tmp_path):
     assert len(convert.expand_paths([tmp_path])) >= 3
 
 
+def test_site_404_redirect():
+    from pathlib import Path
+
+    page = (Path(__file__).resolve().parents[1] / "site" / "404.html").read_text("utf8")
+    assert '<meta http-equiv="refresh" content="0; url=https://brush.fallencinder.online/">' in page
+    assert 'window.location.replace("/");' in page
+    assert 'href="https://brush.fallencinder.online/"' in page
+
+
+@pytest.mark.parametrize("extension", ["abr", "brushset"])
+def test_batch_load_once_and_release(tmp_path, monkeypatch, extension):
+    from brush_bridge.formats import abr, procreate
+
+    module, method, codec = ((abr, "parse", abr.AbrCodec()) if extension == "abr" else
+                             (procreate, "_list_entries", procreate.ProcreateCodec()))
+    path = tmp_path / ("batch." + extension)
+    codec.write([Brush(name=str(i)) for i in range(5)], path)
+    refs = codec.list_refs(path)
+    if extension == "abr":
+        import mmap
+
+        def mapped(source):
+            with source.open("rb") as f:
+                return mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+
+        monkeypatch.setattr(abr, "_open", mapped)
+        refs[0].thumbnail()
+    original = getattr(module, method)
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(module, method, counted)
+    refs[1].key = "999"
+    brushes, errors = convert.load_brushes([refs[4], refs[1], refs[0], refs[4]])
+    assert len(calls) == 1 and len(errors) == 1
+    assert [b.name for b in brushes] == ["4", "0", "4"]
+    assert brushes[0].source.snapshots[path.name] is brushes[1].source.snapshots[path.name]
+    path.unlink()
+
+
 def _wait(qapp, cond, timeout=5.0):
     import time
 
@@ -739,7 +782,7 @@ def test_csp_sut_lag_optimizer_and_prerelease_meta_and_about_dialog(qapp, tmp_pa
     from brush_bridge.formats.csp_optimize import analyze_sut, optimize_sut_file
     from brush_bridge.gui.app import AboutSponsorDialog, MainWindow
 
-    assert __version__ == "0.7.3"
+    assert __version__ == "0.7.4"
 
     # 1. Create a heavy synthetic .sut with 1200x1200 tip, 1024x1024 texture & dual tip, dense spacing, watercolor border & mixing
     big_tip = Image.new("L", (1200, 1200), 220)
@@ -939,3 +982,269 @@ def test_updater_manifest_fallback_and_gui_dialogs(qapp, tmp_path):
 
 
 
+
+
+@pytest.mark.parametrize("source,target", [
+    ("csp", "procreate"), ("procreate", "csp"), ("csp", "csp"),
+    ("procreate", "procreate"), ("abr", "abr"), ("csp", "abr"),
+])
+@pytest.mark.parametrize("detailed", [False, True])
+def test_export_inverted_texture(tmp_path, source, target, detailed):
+    from brush_bridge.core.model import Texture
+    from brush_bridge.core.plugin import codec
+
+    grain = Image.new("L", (128, 128), 37)
+    grain.paste(214, (64, 0, 128, 128))
+    src = convert.export([Brush("Ink", texture=Texture(grain, name="Paper"))], source, tmp_path / "src")[0]
+    brush = codec(source).read(src)[0]
+    native = brush.source.native
+    assert native
+    pixels = brush.texture.image.tobytes()
+    notes = list(brush.notes)
+    path = tmp_path / "out"
+    if detailed:
+        result = convert.export_detailed([brush], target, path, invert_texture=True)
+        assert result.ok, result.entries
+        row = result.entries[0]
+        assert "已按用户选项对纹理执行黑白反相。" in row["warnings"]
+        assert not any("反相" in loss["message"] for loss in row["losses"])
+        files = result.files
+    else:
+        files = convert.export([brush], target, path, invert_texture=True)
+    image = codec(target).read(files[0])[0].texture.image.convert("L")
+    assert [image.getpixel((image.width * x // 4, image.height // 2)) for x in (1, 3)] == [218, 41]
+    assert brush.texture.image.tobytes() == pixels
+    assert brush.source.native is native and native and brush.notes == notes
+
+
+@pytest.mark.parametrize("target,suffix", [
+    ("abr", ".abr"), ("procreate", ".brush"), ("csp", ".sut"), ("krita", ".bundle"),
+    ("krita", ".kpp"), ("sai2", ".saitdat"), ("gimp", ".gbr"), ("mypaint", ".myb"),
+    ("images", ".png"), ("brushpkg", ".brushpkg"),
+])
+def test_duplicate_brushset_exports(tmp_path, target, suffix):
+    from brush_bridge.core.plugin import codec
+
+    src = convert.export([Brush("Ink"), Brush("Ink"), Brush("Ink", size_px=71)],
+                         "procreate", tmp_path / "src.brushset")[0]
+    brushes = codec("procreate").read(src)
+    result = convert.export_detailed(brushes, target, tmp_path / ("out" + suffix))
+    assert result.ok and result.succeeded == 3, result.entries
+    if target in {"abr", "procreate", "brushpkg"} or suffix == ".bundle":
+        assert len(result.files) == 1 and len(codec(target).read(result.files[0])) == 3
+    else:
+        paths = [p for p in result.files if p.suffix == suffix]
+        assert len(set(paths)) == 3
+
+
+def test_invert_dual_and_textureless(tmp_path):
+    from brush_bridge.core.imaging import invert_brush_textures
+    from brush_bridge.core.model import Texture, DualTip
+    from brush_bridge.core.plugin import codec
+
+    brush = Brush("Plain")
+    brush.source.native = {"original": b"data"}
+    assert not invert_brush_textures(brush)
+    for export in (convert.export, convert.export_detailed):
+        out = export([brush], "brushpkg", tmp_path / export.__name__, invert_texture=True)
+        files = out.files if hasattr(out, "files") else out
+        saved = codec("brushpkg").read(files[0])[0]
+        assert saved.source.native == brush.source.native == {"original": b"data"}
+        assert saved.notes == brush.notes == [] and not brush.source.fingerprint
+    brush.dual = DualTip(Image.new("L", (8, 8)), texture=Texture(Image.new("RGB", (8, 8), "white")))
+    assert invert_brush_textures(brush)
+    assert brush.dual.texture.image.mode == "L" and brush.dual.texture.image.getextrema() == (0, 0)
+    assert not brush.source.native
+    brush.texture = Texture(Image.new("L", (8, 8), 7))
+    assert invert_brush_textures(brush)
+    assert brush.texture.image.getextrema() == (248, 248)
+    assert brush.dual.texture.image.getextrema() == (255, 255)
+
+
+def _large_brush():
+    from brush_bridge.core.model import DualTip
+
+    b = Brush("Large", size_px=150, min_size_px=70, max_size_px=200,
+              tips=[Image.new("L", (800, 400)), Image.new("L", (8, 4))],
+              tip_colors=[Image.new("RGBA", (800, 400)), Image.new("RGBA", (8, 4))],
+              dual=DualTip(Image.new("L", (300, 600)), size_px=120))
+    b.source.native = {"original": b"raw"}
+    return b
+
+
+def _assert_limited(b):
+    from brush_bridge.core.reporting import _losses
+
+    assert b.size_px == b.max_size_px == b.min_size_px == b.dual.size_px == 35.5
+    for images in (b.tips, b.tip_colors):
+        assert [im.size for im in images] == [(256, 128), (8, 4)]
+    assert b.tip_colors[0].mode == "RGBA" and b.dual.image.size == (128, 256)
+    assert not b.source.native and not _losses(b)
+    assert sum("已按用户选项" in note for note in b.notes) == 2
+
+
+def test_apply_brush_limits():
+    from brush_bridge.core.imaging import apply_brush_limits
+
+    b = _large_brush()
+    native = b.source.native
+    for size, side in [(None, None), (0, -1), (200, 800)]:
+        assert not apply_brush_limits(b, max_size_px=size, max_tip_px=side)
+        assert b.source.native is native and not b.notes
+    assert apply_brush_limits(b, max_size_px=35.5, max_tip_px=256)
+    assert not apply_brush_limits(b, max_size_px=35.5, max_tip_px=256)
+    _assert_limited(b)
+
+
+@pytest.mark.parametrize("field", ["max_size_px", "min_size_px", "dual", "tips", "tip_colors", "dual_image"])
+def test_single_limit_change_disables_native_replay(field):
+    from brush_bridge.core.imaging import apply_brush_limits
+    from brush_bridge.core.model import DualTip
+
+    b = Brush("One", size_px=30, max_size_px=40)
+    b.source.native = {"original": b"raw"}
+    if field in ("max_size_px", "min_size_px"):
+        setattr(b, field, 60)
+    elif field in ("dual", "dual_image"):
+        b.dual = DualTip(Image.new("L", (60 if field == "dual_image" else 10, 10)),
+                         size_px=60 if field == "dual" else 30)
+    else:
+        getattr(b, field).append(Image.new("L", (60, 10)))
+    assert apply_brush_limits(b, max_size_px=40, max_tip_px=40)
+    assert not b.source.native and len(b.notes) == 1 and b.size_px == 30
+    assert not apply_brush_limits(b, max_size_px=40, max_tip_px=40)
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+@pytest.mark.parametrize("limited", [False, True])
+def test_export_brush_limits(tmp_path, detailed, limited):
+    from brush_bridge.core.plugin import codec
+
+    b = _large_brush()
+    dst = tmp_path / "limits.brushpkg"
+    opts = dict(max_size_px=35.5, max_tip_px=256) if limited else dict(max_size_px=200, max_tip_px=800)
+    if detailed:
+        result = convert.export_detailed([b], "brushpkg", dst, **opts)
+        assert result.ok and not result.entries[0]["losses"]
+    else:
+        convert.export([b], "brushpkg", dst, **opts)
+    [out] = codec("brushpkg").read(dst)
+    if limited:
+        _assert_limited(out)
+    else:
+        assert out.source.native == b.source.native and not out.notes
+    assert (b.size_px, b.min_size_px, b.max_size_px, b.dual.size_px) == (150, 70, 200, 120)
+    assert b.tips[0].size == b.tip_colors[0].size == (800, 400)
+    assert b.dual.image.size == (300, 600) and b.source.native == {"original": b"raw"} and not b.notes
+
+
+def test_cli_brush_limits(tmp_path):
+    from brush_bridge import cli
+    from brush_bridge.core.plugin import codec
+
+    src = convert.export([_large_brush()], "brushpkg", tmp_path / "input.brushpkg")[0]
+    dst = tmp_path / "out.brushpkg"
+    assert cli.main(["convert", str(src), "--to", "brushpkg", "-o", str(dst),
+                     "--max-size-px", "35.5", "--max-tip-px", "256"]) == 0
+    _assert_limited(codec("brushpkg").read(dst)[0])
+
+
+def test_gui_brush_limits(qapp, tmp_path, monkeypatch):
+    from brush_bridge.gui import app
+
+    monkeypatch.setenv("BRUSH_BRIDGE_EXPORT_DIR", str(tmp_path))
+    window = app.MainWindow()
+    page, tools = window.transfer, window.tools
+    for size, tip in [(page.max_size_px, page.max_tip_px), (tools.sai2_max_size_px, tools.sai2_max_tip_px)]:
+        assert (size.minimum(), size.maximum(), size.singleStep(), size.value()) == (0, 5000, 5, 0)
+        assert size.specialValueText() == "不限制" and size.suffix() == " px"
+        assert tip.currentData() == 0 and [tip.itemData(i) for i in range(tip.count())] == [0, 512, 256, 1024]
+        size.setValue(45)
+        tip.setCurrentIndex(2)
+    page._show_refs(_refs(1), "file", None)
+    page._check_all(True)
+    page.target.setCurrentIndex(next(i for i in range(page.target.count())
+                                     if page.target.itemData(i) and page.target.itemData(i)[1].id == "images"))
+    calls = []
+    monkeypatch.setattr(app.QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "out.png"), ""))
+    monkeypatch.setattr(page, "_run_transfer", lambda refs, run, **kw: run([], []))
+    monkeypatch.setattr(page, "_export", lambda *a, **kw: calls.append(kw))
+    page._go()
+    tools.install = object()
+    monkeypatch.setattr(tools, "_selected_ref", lambda: _refs(1)[0])
+    monkeypatch.setattr(tools, "_run_sai2_install", lambda work, *a: work())
+    adapter = app.plugin_app("sai2")
+    for method in ("install", "install_files"):
+        monkeypatch.setattr(adapter, method, lambda *a, **kw: calls.append(kw))
+    tools._install_selected()
+    tools._import_sai2_paths([tmp_path])
+    window.close()
+    assert [(kw["max_size_px"], kw["max_tip_px"]) for kw in calls] == [(45, 256)] * 3
+
+
+def test_gui_invert_texture_option(qapp, tmp_path, monkeypatch):
+    from brush_bridge.gui import app
+
+    monkeypatch.setenv("BRUSH_BRIDGE_EXPORT_DIR", str(tmp_path))
+    window = app.MainWindow()
+    page = window.transfer
+    assert page.invert_texture.text() == "纹理反相（黑白反转）"
+    assert not page.invert_texture.isChecked()
+    page.invert_texture.setChecked(True)
+    page._show_refs(_refs(1), "file", None)
+    page._check_all(True)
+    page.target.setCurrentIndex(next(i for i in range(page.target.count())
+                                     if page.target.itemData(i) and page.target.itemData(i)[1].id == "images"))
+    monkeypatch.setattr(app.QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "out.png"), ""))
+    captured = {}
+    monkeypatch.setattr(page, "_run_transfer", lambda refs, run, **kw: run([], []))
+    monkeypatch.setattr(page, "_export", lambda *a, **kw: captured.update(kw))
+    page._go()
+    window.close()
+    assert captured["invert_texture"] is True
+
+
+def test_cli_invert_texture(tmp_path):
+    from brush_bridge import cli
+    from brush_bridge.core.model import Texture
+    from brush_bridge.core.plugin import codec
+
+    src = convert.export([Brush("Ink", texture=Texture(Image.new("L", (16, 16), 35)))],
+                         "brushpkg", tmp_path / "input.brushpkg")[0]
+    dst = tmp_path / "out.brushpkg"
+    assert cli.main(["convert", str(src), "--to", "brushpkg", "-o", str(dst), "--invert-texture"]) == 0
+    assert codec("brushpkg").read(dst)[0].texture.image.getextrema() == (220, 220)
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+def test_mypaint_preserves_existing_preview_and_pairs(tmp_path, detailed):
+    from brush_bridge.formats.mypaint import preview_path
+
+    existing = tmp_path / "Ink_prev.png"
+    existing.write_bytes(b"keep")
+    brushes = [Brush("Ink"), Brush("Ink")]
+    if detailed:
+        result = convert.export_detailed(brushes, "mypaint", tmp_path / "out.myb")
+        assert result.ok, result.entries
+        files = result.files
+    else:
+        files = convert.export(brushes, "mypaint", tmp_path / "out.myb")
+    assert existing.read_bytes() == b"keep"
+    outputs = [p for p in files if p.suffix == ".myb"]
+    assert len(set(outputs)) == 2
+    assert all(preview_path(p) in files and preview_path(p).is_file() for p in outputs)
+
+
+def test_sai2_file_export_reports_skipped_brush(tmp_path, monkeypatch):
+    from brush_bridge.formats import sai2
+
+    original = sai2.choose_mode
+
+    def choose_mode(brush):
+        if brush.name == "Bad":
+            raise ValueError("invalid brush")
+        return original(brush)
+
+    monkeypatch.setattr(sai2, "choose_mode", choose_mode)
+    with pytest.raises(ValueError, match="Bad.*invalid brush"):
+        convert.export([Brush("Good"), Brush("Bad")], "sai2", tmp_path / "tools")
