@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -260,7 +261,7 @@ def documents_dir() -> Path:
         from ctypes import wintypes
 
         buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
-        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0:
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value.strip():
             return Path(buf.value)
     return Path.home() / "Documents"
 
@@ -269,14 +270,44 @@ def appdata() -> Path:
     return Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
 
 
+def _is_writable_dir(directory: Path) -> bool:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        if not directory.is_dir():
+            return False
+        with tempfile.NamedTemporaryFile(dir=directory) as probe:
+            probe.write(b"1")
+        return True
+    except OSError:
+        return False
+
+
 def export_dir(sub: str = "") -> Path:
-    """User-visible folder for generated files (manual-import fallback): Documents/BrushBridge/<sub>."""
-    d = Path(os.environ["BRUSH_BRIDGE_EXPORT_DIR"]) if os.environ.get("BRUSH_BRIDGE_EXPORT_DIR") \
-        else documents_dir() / "BrushBridge"
-    if sub:
-        d = d / safe_filename(sub)
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    """Prefer Documents, but allow for redirected or write-protected folders."""
+    override = os.environ.get("BRUSH_BRIDGE_EXPORT_DIR")
+    candidates = [lambda: Path(override)] if override else []
+    candidates.extend([
+        lambda: documents_dir() / "BrushBridge",
+        lambda: Path.home() / "Documents" / "BrushBridge",
+        lambda: Path.home() / "Desktop" / "BrushBridge",
+        lambda: Path.home() / "Downloads" / "BrushBridge",
+    ])
+    if getattr(sys, "frozen", False):
+        candidates.append(lambda: Path(sys.executable).resolve().parent / "BrushBridge输出")
+    candidates.append(lambda: Path(tempfile.gettempdir()) / "BrushBridge")
+    seen = set()
+    for candidate in candidates:
+        try:
+            base = candidate()
+        except OSError:
+            continue
+        if base in seen:
+            continue
+        seen.add(base)
+        directory = base / safe_filename(sub) if sub else base
+        if _is_writable_dir(directory):
+            return directory
+    return Path(tempfile.gettempdir())
 
 
 def first_existing(paths: Iterable[Path]) -> Optional[Path]:

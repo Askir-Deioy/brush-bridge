@@ -17,6 +17,164 @@ def qapp():
     yield app
 
 
+def test_documents_dir_ignores_blank_shell_path(tmp_path, monkeypatch):
+    import ctypes
+    from pathlib import Path
+    from types import SimpleNamespace
+    from brush_bridge.core import system
+
+    def blank_path(*args):
+        args[-1].value = "   "
+        return 0
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(system, "IS_WINDOWS", True)
+    shell = SimpleNamespace(SHGetFolderPathW=blank_path)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(shell32=shell), raising=False)
+    assert system.documents_dir() == tmp_path / "Documents"
+
+
+@pytest.mark.parametrize("failure", ["lookup", "missing_drive", "protected"])
+def test_export_dir_falls_back_from_documents(tmp_path, monkeypatch, failure):
+    from pathlib import Path
+    from brush_bridge.core import system
+
+    monkeypatch.delenv("BRUSH_BRIDGE_EXPORT_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    documents = tmp_path / "Documents"
+    blocked = documents / "BrushBridge" / "导出"
+
+    def lookup():
+        if failure == "lookup":
+            raise PermissionError("shell lookup denied")
+        return documents
+
+    monkeypatch.setattr(system, "documents_dir", lookup)
+    expected = blocked
+    if failure == "missing_drive":
+        mkdir = Path.mkdir
+
+        def guarded_mkdir(directory, *args, **kwargs):
+            if directory == blocked:
+                raise FileNotFoundError("drive unavailable")
+            return mkdir(directory, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", guarded_mkdir)
+        expected = tmp_path / "Desktop" / "BrushBridge" / "导出"
+    elif failure == "protected":
+        blocked.mkdir(parents=True)
+        create = system.tempfile.NamedTemporaryFile
+
+        def guarded_create(*args, **kwargs):
+            if kwargs["dir"] == blocked:
+                raise PermissionError("write denied")
+            return create(*args, **kwargs)
+
+        monkeypatch.setattr(system.tempfile, "NamedTemporaryFile", guarded_create)
+        expected = tmp_path / "Desktop" / "BrushBridge" / "导出"
+    assert system.export_dir("导出") == expected
+    assert list(expected.iterdir()) == []
+
+
+def test_export_dir_exhausts_candidates_in_order(tmp_path, monkeypatch):
+    from pathlib import Path
+    from brush_bridge.core import system
+
+    monkeypatch.setenv("BRUSH_BRIDGE_EXPORT_DIR", str(tmp_path / "override"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(system, "documents_dir", lambda: tmp_path / "redirected")
+    monkeypatch.setattr(system.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(system.sys, "executable", str(tmp_path / "app.exe"))
+    monkeypatch.setattr(system.tempfile, "gettempdir", lambda: str(tmp_path / "temp"))
+    attempts = []
+    monkeypatch.setattr(system, "_is_writable_dir", lambda path: attempts.append(path))
+    assert system.export_dir() == tmp_path / "temp"
+    assert attempts == [tmp_path / name for name in (
+        "override", "redirected/BrushBridge", "Documents/BrushBridge", "Desktop/BrushBridge",
+        "Downloads/BrushBridge", "BrushBridge输出", "temp/BrushBridge")]
+
+
+@pytest.mark.parametrize("elapsed, offscreen, raises, retry", [
+    (0.049, False, False, True), (0.05, False, False, False),
+    (0.001, True, False, False), (0.001, True, True, True),
+])
+def test_pick_save_file(monkeypatch, elapsed, offscreen, raises, retry):
+    from types import SimpleNamespace
+    from brush_bridge.gui import app
+
+    ticks = iter([0, elapsed])
+    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(app.theme, "is_offscreen", lambda: offscreen)
+    calls = []
+    args = (None, "选择导出位置", "test.abr", "*.abr")
+
+    def pick(*params, **kwargs):
+        assert params == args
+        calls.append(kwargs)
+        if kwargs:
+            return "chosen.abr", "*.abr"
+        if raises:
+            raise RuntimeError("native failure")
+        return "", ""
+
+    monkeypatch.setattr(app.QFileDialog, "getSaveFileName", pick)
+    assert app._pick_save_file(*args) == (("chosen.abr", "*.abr") if retry else ("", ""))
+    assert calls == ([{}, {"options": app.QFileDialog.Option.DontUseNativeDialog}] if retry else [{}])
+
+
+def test_transfer_start_reports_unexpected_error(qapp, monkeypatch, caplog):
+    from brush_bridge.gui import app
+
+    def broken_directory(sub):
+        raise RuntimeError("unexpected export failure")
+
+    warnings = []
+    monkeypatch.setattr(app, "export_dir", broken_directory)
+    monkeypatch.setattr(app.QMessageBox, "warning", lambda *args: warnings.append(args))
+    app.load_plugins()
+    win = app.MainWindow()
+    try:
+        win.transfer._show_refs([BrushRef(name="Test", key="1", loader=lambda: Brush(name="Test"))], "file", None)
+        win.transfer._check_all(True)
+        win.transfer.go.click()
+        assert warnings == [(win.transfer, "无法打开导出对话框", f"unexpected export failure\n\n日志文件：{app.log_file_path()}")]
+        assert any(record.exc_info for record in caplog.records)
+    finally:
+        win.close()
+
+
+@pytest.mark.parametrize("error", ["PermissionError", "[WinError 5]", "拒绝访问", "Permission denied"])
+def test_export_permission_hint(error):
+    from brush_bridge.gui import app
+
+    message = app._with_permission_hint(error)
+    assert message.startswith(error) and "受控文件夹访问" in message and "桌面" in message
+    assert app._with_permission_hint("格式错误") == "格式错误"
+
+
+def test_logging_fallback_and_exception_visibility(qapp, tmp_path, monkeypatch, caplog):
+    from brush_bridge.gui import app
+
+    blocked = tmp_path / "blocked"
+    blocked.touch()
+    monkeypatch.setenv("LOCALAPPDATA", str(blocked))
+    monkeypatch.setattr(app, "_log_path", None)
+    monkeypatch.setattr(app.tempfile, "gettempdir", lambda: str(tmp_path))
+    configured = []
+    monkeypatch.setattr(app.logging, "basicConfig", lambda **kwargs: configured.append(kwargs["filename"]))
+    app._setup_logging()
+    expected = tmp_path / "BrushBridge" / "brush-bridge.log"
+    assert configured == [expected] and app.log_file_path() == expected
+
+    messages = []
+    monkeypatch.setattr(app.QMessageBox, "critical", lambda parent, title, text: messages.append(text))
+    for offscreen in (True, False):
+        monkeypatch.setattr(app.theme, "is_offscreen", lambda: offscreen)
+        app._handle_exception(RuntimeError, RuntimeError("test failure"), None)
+    assert len(messages) == 1 and "test failure" in messages[0] and str(expected) in messages[0]
+    assert sum(record.exc_info is not None for record in caplog.records if record.name == app.__name__) == 2
+
+
 def test_open_export_diagnose(tmp_path):
     src = tmp_path / "a.abr"
     convert.export([Brush(name="A", size_px=20), Brush(name="B", tips=[Image.new("L", (8, 8), 255)])], "abr", src)
@@ -782,7 +940,7 @@ def test_csp_sut_lag_optimizer_and_prerelease_meta_and_about_dialog(qapp, tmp_pa
     from brush_bridge.formats.csp_optimize import analyze_sut, optimize_sut_file
     from brush_bridge.gui.app import AboutSponsorDialog, MainWindow
 
-    assert __version__ == "0.7.4"
+    assert __version__ == "0.7.5"
 
     # 1. Create a heavy synthetic .sut with 1200x1200 tip, 1024x1024 texture & dual tip, dense spacing, watercolor border & mixing
     big_tip = Image.new("L", (1200, 1200), 220)

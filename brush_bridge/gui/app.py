@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import sys
+import tempfile
 import time
 import traceback
 import threading
@@ -79,6 +80,35 @@ from .patch_dialog import PatchManagerDialog, create_extension_widget
 log = logging.getLogger(__name__)
 
 ROLE_SRC = Qt.UserRole + 2
+
+
+def _pick_save_file(parent, title, initial_path, file_filter):
+    args = (parent, title, initial_path, file_filter)
+    started = time.monotonic()
+    try:
+        path, selected_filter = QFileDialog.getSaveFileName(*args)
+    except Exception:
+        log.warning("原生保存对话框异常，改用 Qt 对话框", exc_info=True)
+    else:
+        if path or theme.is_offscreen() or time.monotonic() - started >= 0.05:
+            return path, selected_filter
+        log.warning("原生保存对话框立即退出，改用 Qt 对话框")
+    return QFileDialog.getSaveFileName(*args, options=QFileDialog.Option.DontUseNativeDialog)
+
+
+def _dialog_start_dir(sub: str) -> str:
+    try:
+        return str(export_dir(sub))
+    except Exception:
+        log.exception("无法确定导出目录：%s", sub)
+        return ""
+
+
+def _with_permission_hint(message: str) -> str:
+    if any(marker in message for marker in ("PermissionError", "WinError 5", "拒绝访问", "Permission denied")):
+        message += "\n\nWindows「受控文件夹访问」或杀毒软件的文档保护可能阻止了写入。请尝试保存到桌面或其他磁盘（如 D:/、E:/）。"
+    return message
+
 
 # Friendlier names for export targets (codec names come from the format plugins).
 CODEC_LABELS = {
@@ -622,6 +652,13 @@ class TransferPage(QWidget):
 
     # go --------------------------------------------------------------------------------------
     def _go(self):
+        try:
+            self._start_transfer()
+        except Exception as exc:
+            log.exception("无法打开导出对话框")
+            QMessageBox.warning(self, "无法打开导出对话框", f"{exc}\n\n日志文件：{log_file_path()}")
+
+    def _start_transfer(self):
         refs = self.checked_refs()
         if not refs:
             QMessageBox.information(self, "还没选笔刷", "请先在中间勾选要转换的笔刷。")
@@ -634,8 +671,7 @@ class TransferPage(QWidget):
             ext = obj.extensions[0] if obj.extensions else ""
             default_name = safe_filename(refs[0].name) if len(refs) == 1 else f"BrushBridge_{len(refs)}笔刷"
             default = export_dir("导出") / default_name
-            path, _ = QFileDialog.getSaveFileName(self, "选择导出位置", str(default) + ext,
-                                                  f"{codec_label(obj)} (*{ext})")
+            path, _ = _pick_save_file(self, "选择导出位置", str(default) + ext, f"{codec_label(obj)} (*{ext})")
             if not path:
                 return
             opts = _brush_limit_options(self.max_size_px, self.max_tip_px)
@@ -664,7 +700,7 @@ class TransferPage(QWidget):
         if notes:
             msg += "\n\n转换提示：\n· " + "\n· ".join(notes)
         files = result.files + ([result.report_path] if result.report_path else [])
-        return result.ok, msg, files, False
+        return result.ok, _with_permission_hint(msg), files, False
 
     def _install(self, target: DetectedApp, brushes, **opts):
         res = convert.install(target, brushes, **opts)
@@ -699,7 +735,7 @@ class TransferPage(QWidget):
             self.win.idle()
             self.go.setEnabled(True)
             self.cancel_button.setEnabled(False)
-            QMessageBox.warning(self, "出错了", m)
+            QMessageBox.warning(self, "出错了", _with_permission_hint(m))
 
         run_bg(work, done, fail)
 
@@ -1092,7 +1128,7 @@ class UtilityPage(QWidget):
     def _import_external_folder(self):
         if self.install is None:
             return
-        start_dir = str(export_dir("导出")) if export_dir("导出").is_dir() else str(Path.home() / "Downloads")
+        start_dir = _dialog_start_dir("导出")
         folder = QFileDialog.getExistingDirectory(self, "选择导出的 SAI2 笔刷包文件夹", start_dir)
         if not folder:
             return
@@ -1102,7 +1138,7 @@ class UtilityPage(QWidget):
         if self.install is None:
             return
         exts = " ".join(f"*{e}" for c in codecs() for e in c.extensions)
-        start_dir = str(export_dir("导出")) if export_dir("导出").is_dir() else str(Path.home() / "Downloads")
+        start_dir = _dialog_start_dir("导出")
         files, _ = QFileDialog.getOpenFileNames(
             self, "选择要导入 SAI2 的笔刷文件", start_dir,
             f"笔刷文件 ({exts});;SAI2 工具与素材 (*.saitdat *.bmp *.ini);;所有文件 (*)",
@@ -1270,7 +1306,7 @@ class CspBrushOptimizeCard(QFrame):
         if not self.paths:
             return
         folder = QFileDialog.getExistingDirectory(
-            self, "选择轻量化 .sut 导出目录", str(export_dir("CSP轻量化"))
+            self, "选择轻量化 .sut 导出目录", _dialog_start_dir("CSP轻量化")
         )
         if not folder:
             return
@@ -3470,19 +3506,40 @@ class MainWindow(QMainWindow):
         e.acceptProposedAction()
 
 
+_log_path = None
+
+
+def log_file_path() -> Path:
+    return _log_path or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "BrushBridge" / "brush-bridge.log"
+
+
 def _setup_logging():
-    base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "BrushBridge"
-    base.mkdir(parents=True, exist_ok=True)
-    try:
-        logging.basicConfig(filename=base / "brush-bridge.log", level=logging.INFO, encoding="utf-8",
-                            format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    except PermissionError:
-        logging.basicConfig(level=logging.INFO,
-                            format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    global _log_path
+    fmt = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    for location in (log_file_path, lambda: Path(tempfile.gettempdir()) / "BrushBridge" / "brush-bridge.log"):
+        try:
+            path = location()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            logging.basicConfig(filename=path, level=logging.INFO, encoding="utf-8", format=fmt)
+        except OSError:
+            continue
+        _log_path = path
+        return
+    logging.basicConfig(level=logging.INFO, format=fmt)
+
+
+def _handle_exception(exc_type, exc, tb):
+    if not issubclass(exc_type, Exception):
+        sys.__excepthook__(exc_type, exc, tb)
+        return
+    log.error("未处理的异常", exc_info=(exc_type, exc, tb))
+    if QApplication.instance() is not None and not theme.is_offscreen():
+        QMessageBox.critical(None, "发生未处理的错误", f"{exc_type.__name__}: {exc}\n\n日志文件：{log_file_path()}")
 
 
 def main(argv: Optional[list[str]] = None) -> int:
     _setup_logging()
+    sys.excepthook = _handle_exception
     # Brush decoders used for thumbnails are mostly pure Python and run on worker threads; a short
     # GIL switch interval keeps painting/scrolling responsive while they work (default is 5 ms).
     sys.setswitchinterval(0.0005)

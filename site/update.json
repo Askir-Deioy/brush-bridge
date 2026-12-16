@@ -1,13 +1,12 @@
 {
-  "version": "0.7.4",
-  "tag": "v0.7.4-user",
-  "date": "2026-12-15",
-  "title": "Brush Bridge v0.7.4 多格式兼容修复、PS/SAI2 防卡顿与纹理反相版",
+  "version": "0.7.5",
+  "tag": "v0.7.5-user",
+  "date": "2026-12-16",
+  "title": "Brush Bridge v0.7.5 Windows 10 导出按钮无响应热修版",
   "highlights": [
-    "修复画世界 Pro 多笔刷 .bru（如 .brushset 转 .bru）只导入 1 支的记录偏移 Bug（BB-031），并顺手修复 SAI2 批量导出与 MyPaint 重名预览配对",
-    "修复 CSP 波浪线/花边等丝带(Ribbon)笔刷转 Procreate 断开成印章（BB-029）：完整读写 BrushRibbon、裁除透明留白并校准连续间距",
-    "大幅优化 Photoshop .abr 与 SAI2 防卡顿（BB-030 / BB-033）：ABR 编码提速 14×–48×、批量解析提速 11.4×；SAI2 对齐官方默认关闭高质量采样（scathqsf=0）减轻放大掉帧",
-    "新增「纹理反相（黑白反转）」「笔刷大小上限」「笔尖分辨率限制（512/256 px）」转换与 SAI2 直导选项（BB-032 / BB-033）；官网新增 404 自动跳回首页"
+    "修复部分 Windows 10 机器点击「开始转换」无反应且不弹保存框的问题（BB-034）：当「文档」目录被受控文件夹访问/杀毒软件拦截或 OneDrive 重定向失效时自动回退至可写目录",
+    "新增原生保存对话框异常/瞬退自动切换 Qt 内置保存框、全局异常弹窗与日志落盘，以及文档保护权限拦截中文提示",
+    "完整包含 0.7.4 全部修复与新功能：画世界 Pro 多笔刷 .bru 修复、CSP 丝带转 Procreate 连续校准、PS .abr 提速 14×–48×、SAI2 防卡顿、纹理反相与笔刷大小/笔尖分辨率限制"
   ],
   "notes": "完全免费开源、纯本地运行。强烈推荐下载免安装便携版 (.zip) 解压即用，减少 Windows 安装器拦截提示。",
   "website_url": "https://brush.fallencinder.online/",

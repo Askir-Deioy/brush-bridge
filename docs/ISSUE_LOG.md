@@ -1,6 +1,6 @@
 # 问题台账
 
-最后整理：2026-12-15。状态只在有证据时更新：`open`、`investigating`、`fixed_pending_real_app`、`verified`、`wont_fix`。
+最后整理：2026-12-16。状态只在有证据时更新：`open`、`investigating`、`fixed_pending_real_app`、`verified`、`wont_fix`。
 
 | 编号 | 状态 | 问题 | 当前证据 | 下一步 |
 |---|---|---|---|---|
@@ -37,6 +37,7 @@
 | BB-031 | fixed_pending_real_app | `.brushset` 转画世界 Pro `.bru` 时，包含多支笔刷的文件导入后只能转换出 1 支 | 定位到 `formats/huashijie.py` `_encode()` 硬性二进制 Bug：第 0 条记录 50 字节前缀中的 `rec_end`（`0x7C`）被错误地写在循环末尾并填入了整个文件的 `EOF`（`len(data)`），导致画世界 Pro 读完第 1 支后按 `0x7C` 直接跳到文件尾丢弃后续全部笔刷；旧 v5 回读只扫 PNG 头故未拦截。已在 **0.7.4** 统一所有记录的 50 字节前缀写入并新增 `_validate_prefix_chain()` 链表校验，同时全格式通病审计顺手修复了 `sai2.py` 批量导出同参去重导致数量报错及 `mypaint.py`/`reporting.py` 重名 `_prev.png` 预览配对问题 | 在画世界 Pro 实机导入 0.7.4 由多笔刷 `.brushset` 转出的 `.bru` 确认全部笔刷均可见 |
 | BB-032 | fixed_pending_real_app | 许愿新增「纹理反相（黑白反转）」功能（适配 CSP 白底黑纹与 Procreate / 画世界 Pro 极性相反的纹理） | 已在 **0.7.4** 新增全链路「纹理反相（黑白反转）」：`core/imaging.py` 新增 `invert_brush_textures()` 反转主纹理与双笔刷纹理像素并在实际改动时屏蔽原字节透传（支持同格式反相重导且不改动原笔刷对象）；转换页（`TransferPage`）、`convert.export()`、`reporting.export_detailed()` 与 CLI `--invert-texture` 全部打通并覆盖全格式回读测试 | 在 CSP ↔ Procreate 实机用「纹理反相」导出并对比纸纹明暗极性 |
 | BB-033 | fixed_pending_real_app | SAI2 笔刷通过便捷工具导入后超过 25px 严重卡顿，希望在转换/导入时可直接限定笔刷大小 | 核对本机 SAI2 出厂 `init/scatter/星.ini` 确认官方默认 `HighQualitySampling = 0`（`scathqsf = I:0`），而 `formats/sai2.py` 此前硬编码 `HighQualitySampling = 1` 触发 SAI2 高开销 CPU 超采样。已在 **0.7.4** 对齐官方改为 `0`、对大笔尖+≤5% 过密间距给出防卡顿提示，并在转换页、`03 便捷工具 → SAI2 笔刷管理` 及 CLI 新增可选「笔刷大小上限（px）」「笔尖分辨率（512/256/1024 px）」限制（`apply_brush_limits()`，默认不限制且保护独立素材不误转工具） | 在 SAI2 中实机测试 0.7.4 导出的 >25px 笔刷绘制流畅度及尺寸/笔尖分辨率限制效果 |
+| BB-034 | fixed_pending_real_app | 偶发特例：Windows 10 使用 0.7.4 便携版 ZIP 点击「开始转换」对所有笔刷与目标格式均无反应（未勾选时仍能弹出「还没选笔刷」） | 核对录屏确认 `_go()` 已触发，但在弹出保存对话框前 `export_dir("导出")` 调用 `documents_dir() / "BrushBridge" / "导出"` 建目录（Win10 受控文件夹访问/安全软件文档保护/失效 OneDrive 重定向均会抛 `PermissionError`/`OSError`），且 `--windowed` GUI 槽函数未捕获异常导致静默吞掉；另存在第三方外壳扩展导致原生 `IFileSaveDialog` 瞬退风险。已在 `core/system.py` 实现带真实写入探测的多级 `export_dir()` 回退（文档→用户文档→桌面→下载→便携目录→临时目录），在 `gui/app.py` 新增 `_pick_save_file()`（原生保存框 `<50ms` 瞬退或异常自动切换 `DontUseNativeDialog`）、`_go()` 异常弹窗、全局 `sys.excepthook` 落盘 `brush-bridge.log` 及权限拦截中文提示。全量回归 `347 passed, 7 skipped` | 待发版后在受影响 Windows 10 机器复测（或用 `BRUSH_BRIDGE_EXPORT_DIR` 临时验证是否为文档目录拦截） |
 
 ## 记录规则
 
